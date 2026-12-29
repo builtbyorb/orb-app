@@ -951,33 +951,35 @@ fn navigation_button(
         Stroke::new(1.0, border),
         StrokeKind::Inside,
     );
-    let center = rect.center();
+    paint_navigation_icon(ui.painter(), rect.center(), glyph, icon);
+    response.clicked()
+}
+
+fn paint_navigation_icon(
+    painter: &egui::Painter,
+    center: egui::Pos2,
+    glyph: NavigationIcon,
+    icon: Color32,
+) {
     let stroke = Stroke::new(1.8, icon);
     match glyph {
         NavigationIcon::Back => {
             let tip = center - vec2(3.0, 0.0);
-            ui.painter()
-                .line_segment([center + vec2(3.0, -6.0), tip], stroke);
-            ui.painter()
-                .line_segment([tip, center + vec2(3.0, 6.0)], stroke);
+            painter.line_segment([center + vec2(3.0, -6.0), tip], stroke);
+            painter.line_segment([tip, center + vec2(3.0, 6.0)], stroke);
         }
         NavigationIcon::Down => {
             let tip = center + vec2(0.0, 6.0);
-            ui.painter()
-                .line_segment([center - vec2(0.0, 6.0), tip], stroke);
-            ui.painter()
-                .line_segment([center - vec2(5.0, 0.0), tip], stroke);
-            ui.painter()
-                .line_segment([center + vec2(5.0, 0.0), tip], stroke);
+            painter.line_segment([center - vec2(0.0, 6.0), tip], stroke);
+            painter.line_segment([center - vec2(5.0, 0.0), tip], stroke);
+            painter.line_segment([center + vec2(5.0, 0.0), tip], stroke);
         }
         NavigationIcon::Menu => {
             for y in [-5.0, 0.0, 5.0] {
-                ui.painter()
-                    .line_segment([center + vec2(-7.0, y), center + vec2(7.0, y)], stroke);
+                painter.line_segment([center + vec2(-7.0, y), center + vec2(7.0, y)], stroke);
             }
         }
     }
-    response.clicked()
 }
 
 #[unsafe(no_mangle)]

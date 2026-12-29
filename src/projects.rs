@@ -1,5 +1,6 @@
 use crate::{
-    NavigationIcon, SIDEBAR_ACCENT, desktops, navigation_button, save_json, sidebar_trigger,
+    NavigationIcon, SIDEBAR_ACCENT, desktops, navigation_button, paint_navigation_icon, save_json,
+    sidebar_trigger,
 };
 use base64::Engine;
 use eframe::egui::{
@@ -695,7 +696,8 @@ impl Projects {
         desktops: &mut desktops::Desktops,
         hosts: &[(String, String)],
     ) {
-        let header = Rect::from_min_size(safe.min, vec2(safe.width(), 49.0));
+        let header_height = if self.chat.is_some() { 54.0 } else { 49.0 };
+        let header = Rect::from_min_size(safe.min, vec2(safe.width(), header_height));
         ui.painter()
             .rect_filled(header, 0.0, Color32::from_rgb(22, 22, 27));
         ui.painter().hline(
@@ -703,36 +705,48 @@ impl Projects {
             header.bottom(),
             Stroke::new(1.0, Color32::from_gray(43)),
         );
-        let menu = Rect::from_min_size(header.min + vec2(10.0, 3.0), vec2(43.0, 43.0));
-        if sidebar_trigger(ui, menu, drawer) {
-            *sidebar = true;
-        }
-        let back = menu.translate(vec2(46.0, 0.0));
-        if self.chat.is_some()
-            && navigation_button(ui, back, NavigationIcon::Back, "Projects", false)
-        {
-            self.select(None);
+        if self.chat.is_some() {
+            let navigation =
+                Rect::from_min_size(header.left_center() + vec2(10.0, -21.0), vec2(80.0, 42.0));
+            outline_pill(ui, navigation);
+            ui.painter().vline(
+                navigation.center().x,
+                navigation.center().y - 12.0..=navigation.center().y + 12.0,
+                Stroke::new(1.0, Color32::from_gray(62)),
+            );
+            let menu = Rect::from_min_max(
+                navigation.min,
+                pos2(navigation.center().x, navigation.bottom()),
+            );
+            let back = menu.translate(vec2(menu.width(), 0.0));
+            if !drawer && header_navigation(ui, menu, NavigationIcon::Menu, "Open sidebar") {
+                *sidebar = true;
+            }
+            if header_navigation(ui, back, NavigationIcon::Back, "Back to projects") {
+                self.select(None);
+                return;
+            }
+        } else {
+            let menu = Rect::from_min_size(header.min + vec2(10.0, 3.0), vec2(43.0, 43.0));
+            if sidebar_trigger(ui, menu, drawer) {
+                *sidebar = true;
+            }
         }
         if let Some(chat) = &mut self.chat {
             let online = hosts.iter().any(|(id, _)| id == &chat.selected.host);
             let draft = self.saved.drafts.entry(chat.selected.key()).or_default();
             let before = draft.clone();
             let width = (safe.width() * 0.32).clamp(82.0, 142.0);
-            let title = Rect::from_min_max(
-                pos2(back.right() + 5.0, header.top()),
-                pos2(header.right() - width - 14.0, header.bottom()),
-            );
-            ui.put(
-                title,
-                egui::Label::new(RichText::new(&chat.selected.project.name).strong()).truncate(),
-            );
             let selector = Rect::from_min_size(
-                pos2(header.right() - width - 8.0, header.top() + 11.0),
-                vec2(width, 32.0),
+                header.right_center() - vec2(width + 10.0, 20.0),
+                vec2(width, 40.0),
             );
-            ui.scope_builder(UiBuilder::new().max_rect(selector), |ui| {
-                desktop_selector(ui, chat, draft, online, desktops)
-            });
+            let title = Rect::from_min_max(
+                header.min + vec2(98.0, 0.0),
+                pos2(selector.left() - 6.0, header.bottom()),
+            );
+            project_identity(ui, title, chat);
+            let selector_popup = desktop_selector(ui, selector, chat, draft, online, desktops);
             let body = Rect::from_min_max(pos2(safe.left(), header.bottom()), safe.max);
             ui.scope_builder(
                 UiBuilder::new()
@@ -740,6 +754,12 @@ impl Projects {
                     .layout(Layout::top_down(Align::Min)),
                 |ui| chat_view(ui, chat, draft, self.save_error, &mut self.composer_rect),
             );
+            if let (Some(popup), Some((editor, covered))) =
+                (selector_popup, &mut self.composer_rect)
+                && popup.intersects(*editor)
+            {
+                *covered = true;
+            }
             if *draft != before {
                 self.save();
             }
@@ -902,13 +922,88 @@ impl Projects {
     }
 }
 
+fn outline_pill(ui: &Ui, rect: Rect) {
+    ui.painter().rect_stroke(
+        rect,
+        rect.height() / 2.0,
+        Stroke::new(1.0, Color32::from_gray(57)),
+        egui::StrokeKind::Inside,
+    );
+}
+
+fn header_navigation(ui: &mut Ui, rect: Rect, icon: NavigationIcon, label: &str) -> bool {
+    let response = ui.interact(rect, ui.scope_id().with(label), egui::Sense::click());
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), label));
+    paint_navigation_icon(
+        ui.painter(),
+        rect.center(),
+        icon,
+        ui.style().interact(&response).fg_stroke.color,
+    );
+    response.on_hover_text(label).clicked()
+}
+
+fn project_identity(ui: &mut Ui, title: Rect, chat: &Chat) {
+    let (status, detail, busy) = chat_status(chat);
+    ui.put(
+        Rect::from_min_size(title.min + vec2(0.0, 7.0), vec2(title.width(), 21.0)),
+        egui::Label::new(
+            RichText::new(&chat.selected.project.name)
+                .size(16.0)
+                .strong(),
+        )
+        .halign(Align::Min)
+        .truncate(),
+    )
+    .on_hover_text(&chat.selected.project.name);
+    let dot_color = if status == "Ready" {
+        Color32::from_rgb(121, 180, 143)
+    } else if busy {
+        SIDEBAR_ACCENT
+    } else {
+        Color32::from_gray(116)
+    };
+    let subtitle = Rect::from_min_size(title.min + vec2(0.0, 28.0), vec2(title.width(), 17.0));
+    ui.painter()
+        .circle_filled(subtitle.left_center() + vec2(4.0, 0.0), 3.5, dot_color);
+    let label = format!("Codex · {}", chat.selected.label);
+    let text_rect = Rect::from_min_max(subtitle.min + vec2(11.0, 0.0), subtitle.max);
+    let font_size = 10.5;
+    let full_width = ui
+        .painter()
+        .layout_no_wrap(
+            label.clone(),
+            egui::FontId::proportional(font_size),
+            ui.visuals().weak_text_color(),
+        )
+        .size()
+        .x;
+    let visible_label = if full_width <= text_rect.width() {
+        &label
+    } else {
+        &chat.selected.label
+    };
+    ui.put(
+        text_rect,
+        egui::Label::new(RichText::new(visible_label).size(font_size).weak())
+            .halign(Align::Min)
+            .truncate(),
+    )
+    .on_hover_text(if detail.is_empty() {
+        format!("{label} · {status}")
+    } else {
+        format!("{label} · {status}\n{detail}")
+    });
+}
+
 fn desktop_selector(
     ui: &mut Ui,
+    rect: Rect,
     chat: &mut Chat,
     draft: &mut Draft,
     online: bool,
     desktops: &mut desktops::Desktops,
-) {
+) -> Option<Rect> {
     let host = &chat.selected.host;
     let inventory = desktops::inventory(host).unwrap_or_default();
     if online && !chat.inventory_requested {
@@ -921,15 +1016,77 @@ fn desktop_selector(
         .find(|item| Some(&item.id) == draft.desktop.as_ref());
     let mut target = draft.desktop.clone();
     let mut open = false;
-    egui::ComboBox::from_id_salt("project-desktop")
-        .width(ui.available_width())
-        .truncate()
-        .selected_text(selected.map_or("Desktop", |item| item.name.as_str()))
-        .show_ui(ui, |ui| {
+    let label = selected.map_or("Desktop", |item| item.name.as_str());
+    let button = ui.interact(
+        rect,
+        ui.scope_id().with("project-desktop"),
+        egui::Sense::click(),
+    );
+    button.widget_info(|| {
+        egui::WidgetInfo::labeled(
+            egui::Role::Button,
+            ui.is_enabled(),
+            format!("Desktop · {label}"),
+        )
+    });
+    if button.hovered() || button.has_focus() {
+        ui.painter()
+            .rect_filled(rect, rect.height() / 2.0, Color32::from_gray(40));
+    }
+    outline_pill(ui, rect);
+    let stroke = Stroke::new(1.35, SIDEBAR_ACCENT);
+    let monitor = Rect::from_center_size(rect.left_center() + vec2(12.0, -2.0), vec2(12.0, 9.0));
+    ui.painter()
+        .rect_stroke(monitor, 1.0, stroke, egui::StrokeKind::Inside);
+    ui.painter().line_segment(
+        [
+            monitor.center_bottom(),
+            monitor.center_bottom() + vec2(0.0, 3.0),
+        ],
+        stroke,
+    );
+    ui.painter().line_segment(
+        [
+            monitor.center_bottom() + vec2(-3.0, 3.0),
+            monitor.center_bottom() + vec2(3.0, 3.0),
+        ],
+        stroke,
+    );
+    paint_chevron(
+        ui,
+        rect.right_center() - vec2(10.0, 0.0),
+        ui.visuals().text_color(),
+    );
+    paint_toolbar_label(
+        ui,
+        Rect::from_min_max(rect.min + vec2(21.0, 0.0), rect.max - vec2(16.0, 0.0)),
+        label,
+        None,
+        egui::Align2::LEFT_CENTER,
+    );
+    let popup = egui::Popup::menu(&button)
+        .align(egui::RectAlign::BOTTOM_END)
+        .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+        .width(180.0)
+        .show(|ui| {
             ui.add_enabled_ui(chat.tool.is_none(), |ui| {
-                ui.selectable_value(&mut target, None, "No desktop");
-                for item in &inventory.items {
-                    ui.selectable_value(&mut target, Some(item.id.clone()), &item.name);
+                let max_height = (ui.ctx().content_rect().height() / 3.0).min(210.0);
+                let picked = egui::ScrollArea::vertical()
+                    .max_height(max_height)
+                    .show(ui, |ui| {
+                        let mut picked = ui
+                            .selectable_value(&mut target, None, "No desktop")
+                            .clicked();
+                        for item in &inventory.items {
+                            picked |= ui
+                                .selectable_value(&mut target, Some(item.id.clone()), &item.name)
+                                .clicked();
+                        }
+                        picked
+                    })
+                    .inner;
+                if picked {
+                    ui.close();
                 }
             });
             ui.separator();
@@ -958,7 +1115,8 @@ fn desktop_selector(
             if inventory.state == "error" {
                 ui.weak(&inventory.message);
             }
-        });
+        })
+        .map(|popup| popup.response.rect);
     if target != draft.desktop {
         draft.desktop = target;
         draft.permission = Permission::Read;
@@ -986,6 +1144,7 @@ fn desktop_selector(
             desktops::request(host, &json!({"op":"list"}));
         }
     }
+    popup
 }
 
 fn chat_view(
@@ -997,39 +1156,9 @@ fn chat_view(
 ) {
     let bounds = ui.max_rect();
     let (status, detail, busy) = chat_status(chat);
-    let bar = Rect::from_min_size(
-        bounds.min + vec2(12.0, 0.0),
-        vec2(bounds.width() - 24.0, 28.0),
-    );
-    let status_font = egui::FontId::proportional(12.0);
-    let status_width = ui
-        .painter()
-        .layout_no_wrap(
-            status.into(),
-            status_font.clone(),
-            ui.visuals().weak_text_color(),
-        )
-        .size()
-        .x;
-    ui.painter().text(
-        bar.right_center(),
-        egui::Align2::RIGHT_CENTER,
-        status,
-        status_font,
-        ui.visuals().weak_text_color(),
-    );
-    let identity = Rect::from_min_max(
-        bar.min,
-        pos2(bar.right() - status_width - 8.0, bar.bottom()),
-    );
-    ui.scope_builder(UiBuilder::new().max_rect(identity), |ui| {
-        ui.horizontal_centered(|ui| {
-            ui.strong("Codex");
-            ui.add(egui::Label::new(RichText::new(&chat.selected.label).weak()).truncate());
-        });
-    });
+    let bar = bounds.shrink2(vec2(12.0, 0.0));
     let editor_height = if bounds.height() < 250.0 { 27.0 } else { 39.0 };
-    let toolbar_height = 30.0;
+    let toolbar_height = 40.0;
     let show_turn_actions = chat.running || !chat.queue.is_empty();
     let bottom = bounds.bottom() - 6.0;
     let gap = ui.spacing().item_spacing.y;
@@ -1042,9 +1171,9 @@ fn chat_view(
         } else {
             0.0
         };
-    let composer_top = (bottom - composer_height).max(bar.bottom());
+    let composer_top = (bottom - composer_height).max(bar.top());
     let history = Rect::from_min_max(
-        pos2(bar.left(), bar.bottom()),
+        pos2(bar.left(), bar.top() + 4.0),
         pos2(bar.right(), composer_top - 4.0),
     );
     let mut preview = None;
@@ -1165,35 +1294,24 @@ fn chat_view(
             .layout(Layout::top_down(Align::Min)),
         |ui| {
             Frame::new()
-                .fill(Color32::from_rgb(27, 27, 31))
+                .fill(Color32::from_rgb(33, 33, 37))
                 .corner_radius(16)
                 .stroke(Stroke::new(1.0, Color32::from_gray(48)))
                 .inner_margin(8)
                 .show(ui, |ui| {
                     ui.set_width(ui.available_width());
-                    ui.horizontal_top(|ui| {
-                        let paste_width = 44.0;
-                        let text_width =
-                            (ui.available_width() - paste_width - ui.spacing().item_spacing.x)
-                                .max(1.0);
-                        let (rect, _) = ui.allocate_exact_size(
-                            vec2(text_width, editor_height),
-                            egui::Sense::hover(),
-                        );
-                        if ui.is_enabled() && chat.image.is_none() {
-                            *composer_rect = Some((rect, false));
-                        }
-                        if ui
-                            .add_sized(
-                                [paste_width, 24.0],
-                                Button::new(RichText::new("Paste").small()),
-                            )
-                            .on_hover_text("Paste from Android clipboard")
-                            .clicked()
-                        {
-                            chat.paste_requested = true;
-                        }
-                    });
+                    let (editor, _) = ui.allocate_exact_size(
+                        vec2(ui.available_width(), editor_height),
+                        egui::Sense::hover(),
+                    );
+                    if ui.is_enabled() && chat.image.is_none() {
+                        *composer_rect = Some((editor, false));
+                    }
+                    ui.painter().hline(
+                        editor.x_range(),
+                        editor.bottom() + gap * 0.5,
+                        Stroke::new(1.0, Color32::from_gray(57)),
+                    );
                     let ready =
                         chat.joined && !draft.text.trim().is_empty() && chat.pending.is_none();
                     if show_turn_actions {
@@ -1218,17 +1336,59 @@ fn chat_view(
                         ui.set_min_height(toolbar_height);
                         let room = ui.available_width();
                         let spacing = ui.spacing().item_spacing.x;
-                        let permission_width = (room * 0.31).min(97.0);
-                        let send_width = if chat.running { 51.0 } else { 44.0 };
-                        let settings_width =
-                            (room - permission_width - send_width - spacing * 2.0).max(1.0);
-                        let permissions = ui
-                            .add_sized(
-                                [permission_width, toolbar_height],
-                                Button::new(RichText::new(draft.permission.label()).size(12.0))
-                                    .truncate(),
-                            )
-                            .on_hover_text("Permissions");
+                        let icon_size = (room * 0.14).clamp(30.0, 40.0);
+                        let settings_width = (room - icon_size * 3.0 - spacing * 3.0).max(1.0);
+                        let paste =
+                            toolbar_button(ui, icon_size, toolbar_height, "Paste from clipboard");
+                        let stroke = Stroke::new(1.4, ui.style().interact(&paste).fg_stroke.color);
+                        let center = paste.rect.center();
+                        let clipboard =
+                            Rect::from_center_size(center + vec2(0.0, 1.0), vec2(12.0, 14.0));
+                        ui.painter()
+                            .rect_stroke(clipboard, 1.6, stroke, egui::StrokeKind::Inside);
+                        ui.painter().rect(
+                            Rect::from_center_size(center - vec2(0.0, 6.0), vec2(6.0, 4.0)),
+                            1.5,
+                            Color32::from_rgb(33, 33, 37),
+                            stroke,
+                            egui::StrokeKind::Inside,
+                        );
+                        if paste.clicked() {
+                            chat.paste_requested = true;
+                        }
+
+                        let permission_label =
+                            format!("Permissions · {}", draft.permission.label());
+                        let permissions =
+                            toolbar_button(ui, icon_size, toolbar_height, &permission_label);
+                        let center = permissions.rect.center();
+                        let color = ui.style().interact(&permissions).fg_stroke.color;
+                        ui.painter().add(egui::Shape::closed_line(
+                            [
+                                (-7.0, -5.0),
+                                (0.0, -8.0),
+                                (7.0, -5.0),
+                                (7.0, 0.0),
+                                (5.0, 4.0),
+                                (0.0, 8.0),
+                                (-5.0, 4.0),
+                                (-7.0, 0.0),
+                            ]
+                            .map(|(x, y)| center + vec2(x, y))
+                            .to_vec(),
+                            Stroke::new(1.4, color),
+                        ));
+                        if draft.permission != Permission::Read {
+                            ui.painter().circle_filled(
+                                center + vec2(8.0, 6.0),
+                                2.4,
+                                if draft.permission == Permission::Full {
+                                    SIDEBAR_ACCENT
+                                } else {
+                                    color
+                                },
+                            );
+                        }
                         let permissions_open = composer_popup(
                             &permissions,
                             ui,
@@ -1248,22 +1408,44 @@ fn chat_view(
                         if let Some((_, covered)) = composer_rect {
                             *covered = permissions_open || settings_open;
                         }
-                        let send_text = if chat.running { "Queue" } else { "Send" };
-                        if ui
+                        let send_label = if chat.running {
+                            "Queue message"
+                        } else {
+                            "Send message"
+                        };
+                        let send = ui
                             .add_enabled_ui(ready, |ui| {
-                                ui.add_sized(
-                                    [send_width, toolbar_height],
-                                    Button::new(
-                                        RichText::new(send_text)
-                                            .color(Color32::from_rgb(42, 27, 21)),
-                                    )
-                                    .fill(SIDEBAR_ACCENT)
-                                    .corner_radius(12),
-                                )
+                                toolbar_button(ui, icon_size, toolbar_height, send_label)
                             })
-                            .inner
-                            .clicked()
-                        {
+                            .inner;
+                        let center = send.rect.center();
+                        let radius = icon_size.min(toolbar_height) * 0.45;
+                        let fill = if ready {
+                            if send.hovered() {
+                                SIDEBAR_ACCENT.gamma_multiply(0.9)
+                            } else {
+                                SIDEBAR_ACCENT
+                            }
+                        } else {
+                            Color32::from_rgb(81, 65, 56)
+                        };
+                        ui.painter().circle_filled(center, radius, fill);
+                        let stroke = Stroke::new(
+                            1.7,
+                            if ready {
+                                Color32::from_rgb(42, 27, 21)
+                            } else {
+                                Color32::from_rgb(174, 151, 138)
+                            },
+                        );
+                        let tip = center - vec2(0.0, 6.0);
+                        ui.painter()
+                            .line_segment([tip, center + vec2(0.0, 6.0)], stroke);
+                        ui.painter()
+                            .line_segment([center - vec2(5.0, 1.0), tip], stroke);
+                        ui.painter()
+                            .line_segment([tip, center + vec2(5.0, -1.0)], stroke);
+                        if send.clicked() {
                             chat.submit(draft, false);
                         }
                     });
@@ -1402,6 +1584,65 @@ fn render_visible_messages(
     }
 }
 
+fn toolbar_button(ui: &mut Ui, width: f32, height: f32, label: &str) -> egui::Response {
+    let response = ui.add_sized([width, height], Button::new("").frame(false));
+    response
+        .widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, response.enabled(), label));
+    response.on_hover_text(label)
+}
+
+fn paint_chevron(ui: &Ui, center: egui::Pos2, color: Color32) {
+    let stroke = Stroke::new(1.4, color);
+    ui.painter()
+        .line_segment([center + vec2(-3.5, -1.5), center + vec2(0.0, 2.0)], stroke);
+    ui.painter()
+        .line_segment([center + vec2(0.0, 2.0), center + vec2(3.5, -1.5)], stroke);
+}
+
+fn paint_toolbar_label(
+    ui: &Ui,
+    rect: Rect,
+    label: &str,
+    effort: Option<&str>,
+    align: egui::Align2,
+) {
+    let painter = ui.painter().with_clip_rect(ui.clip_rect().intersect(rect));
+    let font = egui::FontId::proportional(12.0);
+    let text_color = ui.visuals().text_color();
+    if let Some(effort) = effort {
+        let effort = painter.layout_no_wrap(format!(" · {effort}"), font.clone(), SIDEBAR_ACCENT);
+        let model_max = (rect.width() - effort.size().x).max(0.0);
+        let mut job = egui::text::LayoutJob::simple_singleline(label.to_owned(), font, text_color);
+        job.wrap.max_width = model_max;
+        job.wrap.max_rows = 1;
+        let model = painter.layout_job(job);
+        let x = rect.right() - effort.size().x - model.size().x;
+        painter.galley(
+            pos2(x, rect.center().y - model.size().y * 0.5),
+            model,
+            text_color,
+        );
+        painter.galley(
+            pos2(
+                rect.right() - effort.size().x,
+                rect.center().y - effort.size().y * 0.5,
+            ),
+            effort,
+            SIDEBAR_ACCENT,
+        );
+    } else {
+        let mut job = egui::text::LayoutJob::simple_singleline(label.to_owned(), font, text_color);
+        job.wrap.max_width = rect.width();
+        job.wrap.max_rows = 1;
+        let galley = painter.layout_job(job);
+        painter.galley(
+            align.align_size_within_rect(galley.size(), rect).min,
+            galley,
+            text_color,
+        );
+    }
+}
+
 fn composer_models(
     ui: &mut Ui,
     chat: &mut Chat,
@@ -1410,23 +1651,31 @@ fn composer_models(
     height: f32,
     top: f32,
 ) -> bool {
-    let model_label = nonempty(&draft.model).unwrap_or("Default model");
+    let model_label = nonempty(&draft.model).unwrap_or("Default");
     let short_label = model_label.strip_prefix("gpt-").unwrap_or(model_label);
     let effort = nonempty(&draft.effort).or_else(|| {
         chat.model(&draft.model)
             .and_then(|model| model.effort.as_deref())
     });
-    let reasoning = effort
-        .map(reasoning_label)
-        .unwrap_or_else(|| "Reasoning".into());
-    let button = ui
-        .add_sized(
-            [width, height],
-            Button::new(short_label)
-                .right_text(RichText::new(reasoning).small().color(SIDEBAR_ACCENT))
-                .truncate(),
-        )
-        .on_hover_text("Model and reasoning");
+    let reasoning = effort.map(reasoning_label);
+    let model_label = match &reasoning {
+        Some(reasoning) => format!("Model and reasoning · {short_label} · {reasoning}"),
+        None => format!("Model and reasoning · {short_label}"),
+    };
+    let button = toolbar_button(ui, width, height, &model_label);
+    let label = Rect::from_min_max(button.rect.min, button.rect.max - vec2(19.0, 0.0));
+    paint_toolbar_label(
+        ui,
+        label,
+        short_label,
+        reasoning.as_deref(),
+        egui::Align2::RIGHT_CENTER,
+    );
+    paint_chevron(
+        ui,
+        button.rect.right_center() - vec2(9.0, 0.0),
+        ui.visuals().weak_text_color(),
+    );
     if button.clicked() {
         chat.choosing_model = false;
     }
@@ -1547,7 +1796,7 @@ fn menu_choice(ui: &mut Ui, label: &str, detail: Option<&str>, selected: bool) -
     let response = ui.add_sized([ui.available_width(), 25.0], button);
     if selected {
         ui.painter().circle_filled(
-            response.rect.right_center() - vec2(11.0, 0.0),
+            response.rect.right_center() - vec2(10.0, 0.0),
             3.0,
             SIDEBAR_ACCENT,
         );
