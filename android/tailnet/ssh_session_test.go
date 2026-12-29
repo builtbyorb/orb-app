@@ -130,6 +130,16 @@ func TestSSHSetupAndHostVerification(t *testing.T) {
 
 	reports, _, stop = start(false, fingerprint)
 	waitFor(reports, "connected")
+	select {
+	case sample := <-reports:
+		if sample.Vitals == nil || sample.Vitals.RAM == nil ||
+			sample.Vitals.RAM.Total != 16*1024*1024*1024 || sample.Vitals.GPU == nil ||
+			*sample.Vitals.GPU != 18 || sample.Vitals.Uptime == nil || sample.Vitals.Disk == nil {
+			t.Fatalf("expected a vitals snapshot from the authenticated SSH connection, got %+v", sample)
+		}
+	case <-ctx.Done():
+		t.Fatal("timed out waiting for SSH vitals")
+	}
 	stop()
 
 	attempts := passwords.Load()
@@ -175,11 +185,18 @@ func serveFixture(conn net.Conn, config *ssh.ServerConfig, home string) {
 				continue
 			}
 			var payload struct{ Command string }
-			if ssh.Unmarshal(req.Payload, &payload) != nil || payload.Command != installKey {
+			if ssh.Unmarshal(req.Payload, &payload) != nil ||
+				(payload.Command != installKey && payload.Command != readVitals) {
 				_ = req.Reply(false, nil)
 				continue
 			}
 			_ = req.Reply(true, nil)
+			if payload.Command == readVitals {
+				_, _ = io.WriteString(stream, "cpu 160 80\nram 6291456 16777216\ndisk 1000 8192\nuptime 15942\ngpu 18 54\nnet eth0 2048 4096\n")
+				_, _ = stream.SendRequest("exit-status", false, ssh.Marshal(struct{ Code uint32 }{0}))
+				_ = stream.Close()
+				break
+			}
 			cmd := exec.Command("sh", "-c", installKey)
 			cmd.Env = append(os.Environ(), "HOME="+home)
 			cmd.Stdin = stream
@@ -191,5 +208,22 @@ func serveFixture(conn net.Conn, config *ssh.ServerConfig, home string) {
 			_ = stream.Close()
 			break
 		}
+	}
+}
+
+func TestVitalsCounterDeltas(t *testing.T) {
+	now := time.Now()
+	baseline, counters := parseVitals("cpu 100 60\nnet eth0 100 100\n", now, vitalsCounters{})
+	if baseline.CPU != nil || baseline.Network != nil || baseline.GPU != nil {
+		t.Fatal("first sample reported rates or an absent GPU")
+	}
+	next, counters := parseVitals("cpu 120 75\nnet eth0 600 350\n", now.Add(5*time.Second), counters)
+	if next.CPU == nil || *next.CPU != 25 || next.Network == nil ||
+		next.Network.Receive != 100 || next.Network.Send != 50 {
+		t.Fatalf("unexpected rates: %+v", next)
+	}
+	reset, _ := parseVitals("cpu 12 10\nnet eth1 1000 1000\n", now.Add(10*time.Second), counters)
+	if reset.CPU != nil || reset.Network != nil {
+		t.Fatal("a counter reset or interface change produced a rate")
 	}
 }

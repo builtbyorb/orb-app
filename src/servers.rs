@@ -1,11 +1,11 @@
 use crate::ssh_identity;
 use eframe::egui::{
-    self, Align2, Button, Color32, Direction, FontId, Frame, Label, Layout, Margin, Rect, RichText,
-    Sense, Stroke, StrokeKind, TextEdit, Ui, UiBuilder, vec2,
+    self, Align, Align2, Button, Color32, Direction, FontId, Frame, Label, Layout, Margin, Rect,
+    RichText, Sense, Stroke, StrokeKind, TextEdit, Ui, UiBuilder, vec2,
 };
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, VecDeque},
     ffi::{CString, c_char, c_int},
     fs, io,
     io::Write,
@@ -16,6 +16,7 @@ use winit::platform::android::activity::AndroidApp;
 use zeroize::Zeroizing;
 
 const ACCENT: Color32 = Color32::from_rgb(255, 193, 142);
+const CONNECTED: Color32 = Color32::from_rgb(121, 205, 152);
 const MUTED: Color32 = Color32::from_rgb(173, 169, 179);
 
 #[link(name = "orbts")]
@@ -68,6 +69,8 @@ enum Screen {
 enum Action {
     Configure(Peer),
     Connect(Peer),
+    OpenSession(Peer),
+    Disconnect,
     Submit {
         peer: Peer,
         profile: Profile,
@@ -82,10 +85,12 @@ struct Status {
     state: String,
     fingerprint: String,
     message: String,
+    vitals: Option<Vitals>,
+    vitals_unavailable: bool,
 }
 
 struct Pending {
-    peer: String,
+    peer: Peer,
     profile: Profile,
     install: bool,
 }
@@ -98,6 +103,7 @@ pub(super) struct Servers {
     pending: Option<Pending>,
     status: Status,
     feedback: Option<String>,
+    history: History,
 }
 
 impl Servers {
@@ -122,6 +128,7 @@ impl Servers {
             pending: None,
             status: Status::default(),
             feedback,
+            history: History::default(),
         }
     }
 
@@ -137,7 +144,9 @@ impl Servers {
         match self.screen {
             Screen::List => true,
             _ => {
-                self.cancel();
+                if self.status.state != "connected" {
+                    self.cancel();
+                }
                 self.feedback = None;
                 self.screen = Screen::List;
                 false
@@ -150,6 +159,7 @@ impl Servers {
             unsafe { OrbSSHCancel() };
         }
         self.status = Status::default();
+        self.history = History::default();
     }
 
     fn configure(&mut self, peer: Peer) {
@@ -213,8 +223,9 @@ impl Servers {
                 message: "Connecting…".into(),
                 ..Status::default()
             };
+            self.history = History::default();
             self.pending = Some(Pending {
-                peer: peer.id.clone(),
+                peer: peer.clone(),
                 profile,
                 install,
             });
@@ -231,13 +242,22 @@ impl Servers {
         let Some(pending) = &mut self.pending else {
             return;
         };
-        ui.ctx().request_repaint_after(Duration::from_millis(250));
+        ui.ctx().request_repaint_after(Duration::from_millis(
+            if self.status.state == "connected" {
+                750
+            } else {
+                250
+            },
+        ));
         self.status = native_json(OrbSSHStatus).unwrap_or_default();
 
+        if let Some(reading) = &self.status.vitals {
+            self.history.record(reading);
+        }
         match self.status.state.as_str() {
             "installed" | "connected" if !self.status.fingerprint.is_empty() => {
                 let changed = pending.profile.fingerprint != self.status.fingerprint
-                    || self.profiles.get(&pending.peer).is_none_or(|old| {
+                    || self.profiles.get(&pending.peer.id).is_none_or(|old| {
                         old.username != pending.profile.username || old.port != pending.profile.port
                     });
                 pending
@@ -246,7 +266,7 @@ impl Servers {
                     .clone_from(&self.status.fingerprint);
                 if changed {
                     self.profiles
-                        .insert(pending.peer.clone(), pending.profile.clone());
+                        .insert(pending.peer.id.clone(), pending.profile.clone());
                     if self
                         .root
                         .as_ref()
@@ -291,7 +311,12 @@ impl Servers {
                 let peers = native_json::<Option<Vec<Peer>>>(OrbPeers)
                     .flatten()
                     .unwrap_or_default();
-                if peers.is_empty() {
+                let connected = self
+                    .pending
+                    .as_ref()
+                    .filter(|_| self.status.state == "connected")
+                    .map(|pending| &pending.peer);
+                if peers.is_empty() && connected.is_none() {
                     ui.label(if tailnet_connected {
                         "No Tailscale devices are visible to Orb."
                     } else {
@@ -299,17 +324,24 @@ impl Servers {
                     });
                 }
                 ui.ctx().request_repaint_after(Duration::from_secs(2));
-                for peer in peers {
-                    match peer_card(ui, &peer) {
-                        Some(true) => action = Some(Action::Connect(peer)),
-                        Some(false) => action = Some(Action::Configure(peer)),
-                        None => {}
+                if let Some(peer) = connected {
+                    action = peer_card(ui, peer, true, true);
+                    if peers.iter().any(|other| other.id != peer.id) {
+                        ui.add_space(6.0);
+                        ui.separator();
+                        ui.add_space(6.0);
                     }
+                }
+                for peer in peers
+                    .iter()
+                    .filter(|peer| connected.is_none_or(|active| active.id != peer.id))
+                {
+                    action = peer_card(ui, peer, false, self.pending.is_none()).or(action);
                     ui.add_space(8.0);
                 }
             }
             Screen::Configure(form) => {
-                device_header(ui, &form.peer);
+                device_header(ui, &form.peer, false);
                 ui.add_space(14.0);
                 let enabled = self.pending.is_none();
                 ui.add_enabled_ui(enabled, |ui| {
@@ -359,20 +391,29 @@ impl Servers {
                 });
             }
             Screen::Session(peer) => {
-                device_header(ui, peer);
-                ui.add_space(12.0);
-                if self.status.state == "connected" {
-                    ui.label("Connected with Orb’s SSH key.");
-                    if ui.button("Disconnect").clicked() {
-                        self.cancel();
-                        self.screen = Screen::List;
+                let connected = self.status.state == "connected";
+                device_header(ui, peer, connected);
+                if connected {
+                    ui.add_space(8.0);
+                    if action_button(ui, 112.0, "Disconnect", false, true) {
+                        action = Some(Action::Disconnect);
                     }
+                    ui.add_space(8.0);
+                    ui.separator();
+                    ui.add_space(6.0);
+                    show_vitals(ui, &self.status, &self.history);
                 }
             }
         }
 
         match action {
             Some(Action::Configure(peer)) => self.configure(peer),
+            Some(Action::OpenSession(peer)) => self.screen = Screen::Session(peer),
+            Some(Action::Disconnect) => {
+                self.cancel();
+                self.feedback = None;
+                self.screen = Screen::List;
+            }
             Some(Action::Connect(peer)) => {
                 if let Some(profile) = self.profiles.get(&peer.id).cloned() {
                     self.begin(&peer, profile, &[], false);
@@ -485,24 +526,43 @@ fn field(ui: &mut Ui, label: &str, value: &mut String, hint: &str, secret: bool)
     ui.add_space(8.0);
 }
 
-fn peer_card(ui: &mut Ui, peer: &Peer) -> Option<bool> {
+fn peer_card(ui: &mut Ui, peer: &Peer, connected: bool, enabled: bool) -> Option<Action> {
     Frame::NONE
         .fill(Color32::from_rgb(22, 22, 27))
         .stroke(Stroke::new(1.0, Color32::from_gray(49)))
         .corner_radius(12.0)
         .inner_margin(Margin::same(12))
         .show(ui, |ui| {
-            device_header(ui, peer);
+            device_header(ui, peer, connected);
             ui.add_space(8.0);
             let width = (ui.available_width() - 8.0) / 2.0;
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 8.0;
-                let configure = action_button(ui, width, "Configure", false, true);
-                let connect = action_button(ui, width, "Connect", true, peer.online);
-                if configure {
-                    Some(false)
-                } else if connect {
-                    Some(true)
+                let (left, right) = if connected {
+                    ("Vitals", "Disconnect")
+                } else {
+                    ("Configure", "Connect")
+                };
+                let left_clicked = action_button(ui, width, left, false, enabled);
+                let right_clicked = action_button(
+                    ui,
+                    width,
+                    right,
+                    true,
+                    enabled && (connected || peer.online),
+                );
+                if left_clicked {
+                    Some(if connected {
+                        Action::OpenSession(peer.clone())
+                    } else {
+                        Action::Configure(peer.clone())
+                    })
+                } else if right_clicked {
+                    Some(if connected {
+                        Action::Disconnect
+                    } else {
+                        Action::Connect(peer.clone())
+                    })
                 } else {
                     None
                 }
@@ -512,7 +572,7 @@ fn peer_card(ui: &mut Ui, peer: &Peer) -> Option<bool> {
         .inner
 }
 
-fn device_header(ui: &mut Ui, peer: &Peer) {
+fn device_header(ui: &mut Ui, peer: &Peer, connected: bool) {
     let (row, _) = ui.allocate_exact_size(vec2(ui.available_width(), 42.0), Sense::hover());
     let center = row.left_center() + vec2(12.0, 0.0);
     for y in [-5.0, 5.0] {
@@ -522,25 +582,31 @@ fn device_header(ui: &mut Ui, peer: &Peer) {
         ui.painter()
             .circle_filled(tray.right_center() - vec2(4.0, 0.0), 1.1, MUTED);
     }
-    let status = if peer.online { "Online" } else { "Offline" };
+    let status = if connected {
+        "SSH connected"
+    } else if peer.online {
+        "Online"
+    } else {
+        "Offline"
+    };
+    let status_position = row.right_center() + vec2(0.0, if connected { 9.0 } else { 0.0 });
     let right = ui.painter().text(
-        row.right_center(),
+        status_position,
         Align2::RIGHT_CENTER,
         status,
         FontId::proportional(12.0),
-        MUTED,
+        if connected { CONNECTED } else { MUTED },
     );
     ui.painter().circle_filled(
         right.left_center() - vec2(8.0, 0.0),
         3.0,
-        if peer.online {
-            Color32::from_rgb(121, 205, 152)
+        if connected || peer.online {
+            CONNECTED
         } else {
             Color32::from_gray(130)
         },
     );
     let left = row.left() + 34.0;
-    let max = (right.left() - 19.0 - left).max(0.0);
     for (text, y, font, color) in [
         (
             &peer.name,
@@ -551,7 +617,12 @@ fn device_header(ui: &mut Ui, peer: &Peer) {
         (&peer.ip, 9.0, FontId::monospace(11.0), MUTED),
     ] {
         let mut job = egui::text::LayoutJob::simple_singleline(text.clone(), font, color);
-        job.wrap = egui::text::TextWrapping::truncate_at_width(max);
+        let end = if connected && y < 0.0 {
+            row.right()
+        } else {
+            right.left() - 19.0
+        };
+        job.wrap = egui::text::TextWrapping::truncate_at_width((end - left).max(0.0));
         let galley = ui.painter().layout_job(job);
         ui.painter().galley(
             egui::pos2(left, row.center().y + y - galley.size().y / 2.0),
@@ -582,4 +653,254 @@ fn action_button(ui: &mut Ui, width: f32, label: &str, primary: bool, enabled: b
     )
     .inner
     .clicked()
+}
+
+#[derive(Deserialize)]
+struct Vitals {
+    sampled: i64,
+    cpu: Option<f32>,
+    #[serde(default)]
+    cpu_available: bool,
+    ram: Option<Capacity>,
+    gpu: Option<f32>,
+    gpu_temp: Option<f32>,
+    disk: Option<Capacity>,
+    network: Option<NetworkRates>,
+    #[serde(default)]
+    network_available: bool,
+    uptime: Option<f64>,
+}
+
+#[derive(Deserialize)]
+struct Capacity {
+    used: f64,
+    total: f64,
+}
+
+#[derive(Deserialize)]
+struct NetworkRates {
+    receive: f64,
+    send: f64,
+}
+
+#[derive(Default)]
+struct History {
+    sampled: Option<i64>,
+    cpu: VecDeque<f32>,
+    gpu: VecDeque<f32>,
+}
+
+impl History {
+    fn record(&mut self, vitals: &Vitals) {
+        if self.sampled == Some(vitals.sampled) {
+            return;
+        }
+        self.sampled = Some(vitals.sampled);
+        for (series, value) in [(&mut self.cpu, vitals.cpu), (&mut self.gpu, vitals.gpu)] {
+            if let Some(value) = value {
+                if series.len() == 24 {
+                    series.pop_front();
+                }
+                series.push_back(value);
+            }
+        }
+    }
+}
+
+fn show_vitals(ui: &mut Ui, status: &Status, history: &History) {
+    let vitals = status.vitals.as_ref();
+    ui.horizontal(|ui| {
+        ui.label(RichText::new("Vitals").size(18.0).strong());
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            if vitals.is_some() && !status.vitals_unavailable {
+                ui.colored_label(MUTED, "Refreshes every 5 s");
+            }
+        });
+    });
+    ui.add_space(6.0);
+    if status.vitals_unavailable {
+        ui.colored_label(MUTED, "Vitals are unavailable on this server.");
+        return;
+    }
+    let Some(vitals) = vitals else {
+        ui.colored_label(MUTED, "Reading server vitals…");
+        return;
+    };
+
+    let width = ui.available_width();
+    let half = (width - 8.0) * 0.5;
+    ui.horizontal_top(|ui| {
+        ui.spacing_mut().item_spacing.x = 8.0;
+        metric_card(ui, half, "CPU", |ui| {
+            let value = vitals.cpu.map_or_else(
+                || {
+                    if vitals.cpu_available {
+                        "Measuring…".into()
+                    } else {
+                        "Unavailable".into()
+                    }
+                },
+                |cpu| format!("{cpu:.0}%"),
+            );
+            metric_value(ui, &value);
+            sparkline(ui, &history.cpu, ACCENT);
+        });
+        metric_card(ui, half, "RAM", |ui| {
+            capacity_value(ui, vitals.ram.as_ref())
+        });
+    });
+    ui.add_space(6.0);
+    ui.horizontal_top(|ui| {
+        ui.spacing_mut().item_spacing.x = 8.0;
+        if let Some(gpu) = vitals.gpu {
+            metric_card(ui, half, "GPU", |ui| {
+                let value = vitals.gpu_temp.map_or_else(
+                    || format!("{gpu:.0}%"),
+                    |temp| format!("{gpu:.0}% · {temp:.0} °C"),
+                );
+                metric_value(ui, &value);
+                sparkline(ui, &history.gpu, Color32::from_rgb(181, 159, 227));
+            });
+        }
+        let disk_width = if vitals.gpu.is_some() { half } else { width };
+        metric_card(ui, disk_width, "Storage · /", |ui| {
+            capacity_value(ui, vitals.disk.as_ref())
+        });
+    });
+    ui.add_space(6.0);
+    metric_card(ui, width, "Network", |ui| {
+        if let Some(network) = &vitals.network {
+            ui.label(
+                RichText::new(format!(
+                    "Down {}/s  ·  Up {}/s",
+                    byte_size(network.receive),
+                    byte_size(network.send),
+                ))
+                .size(15.0)
+                .strong(),
+            );
+        } else if vitals.network_available {
+            ui.colored_label(MUTED, "Waiting for rate…");
+        } else {
+            ui.colored_label(MUTED, "Unavailable");
+        }
+    });
+    ui.add_space(6.0);
+    metric_card(ui, width, "Uptime", |ui| {
+        if let Some(uptime) = vitals.uptime {
+            let minutes = uptime as u64 / 60;
+            metric_value(
+                ui,
+                &format!(
+                    "{}d {}h {}m",
+                    minutes / 1440,
+                    minutes / 60 % 24,
+                    minutes % 60
+                ),
+            );
+        } else {
+            ui.colored_label(MUTED, "Unavailable");
+        }
+    });
+}
+
+fn metric_card(ui: &mut Ui, width: f32, label: &str, content: impl FnOnce(&mut Ui)) {
+    Frame::NONE
+        .fill(Color32::from_rgb(22, 22, 27))
+        .stroke(Stroke::new(1.0, Color32::from_gray(49)))
+        .corner_radius(9.0)
+        .inner_margin(Margin::same(10))
+        .show(ui, |ui| {
+            ui.with_layout(Layout::top_down(Align::Min), |ui| {
+                ui.set_width((width - 22.0).max(1.0));
+                ui.colored_label(MUTED, label);
+                content(ui);
+            });
+        });
+}
+
+fn metric_value(ui: &mut Ui, value: &str) {
+    ui.add(Label::new(RichText::new(value).size(17.0).strong()).truncate());
+}
+
+fn capacity_value(ui: &mut Ui, capacity: Option<&Capacity>) {
+    if let Some(capacity) = capacity {
+        let (unit, suffix) = byte_unit(capacity.total);
+        let amount = |bytes: f64| {
+            let value = bytes / unit;
+            if value >= 100.0 || value.fract() == 0.0 {
+                format!("{value:.0}")
+            } else {
+                format!("{value:.1}")
+            }
+        };
+        ui.add(
+            Label::new(
+                RichText::new(format!(
+                    "{} / {} {suffix}",
+                    amount(capacity.used),
+                    amount(capacity.total),
+                ))
+                .size(13.0)
+                .strong(),
+            )
+            .wrap(),
+        );
+    } else {
+        metric_value(ui, "Unavailable");
+    }
+    let (track, _) = ui.allocate_exact_size(vec2(ui.available_width(), 15.0), Sense::hover());
+    let track = Rect::from_center_size(track.center(), vec2(track.width(), 5.0));
+    ui.painter().rect_filled(track, 3.0, Color32::from_gray(52));
+    if let Some(capacity) = capacity {
+        let fill = Rect::from_min_size(
+            track.min,
+            vec2(
+                track.width() * (capacity.used / capacity.total) as f32,
+                track.height(),
+            ),
+        );
+        ui.painter().rect_filled(fill, 3.0, CONNECTED);
+    }
+}
+
+fn byte_unit(bytes: f64) -> (f64, &'static str) {
+    const KIB: f64 = 1024.0;
+    const MIB: f64 = KIB * 1024.0;
+    const GIB: f64 = MIB * 1024.0;
+    const TIB: f64 = GIB * 1024.0;
+    if bytes >= TIB {
+        (TIB, "TiB")
+    } else if bytes >= GIB {
+        (GIB, "GiB")
+    } else if bytes >= MIB {
+        (MIB, "MiB")
+    } else {
+        (KIB, "KiB")
+    }
+}
+
+fn byte_size(bytes: f64) -> String {
+    let (unit, suffix) = byte_unit(bytes);
+    let digits = usize::from(suffix != "KiB");
+    format!("{:.*} {suffix}", digits, bytes / unit)
+}
+
+fn sparkline(ui: &mut Ui, series: &VecDeque<f32>, color: Color32) {
+    let (area, _) = ui.allocate_exact_size(vec2(ui.available_width(), 15.0), Sense::hover());
+    if series.len() < 2 {
+        return;
+    }
+    let points = series
+        .iter()
+        .enumerate()
+        .map(|(index, reading)| {
+            egui::pos2(
+                area.left() + area.width() * index as f32 / (series.len() - 1) as f32,
+                area.bottom() - area.height() * (reading / 100.0),
+            )
+        })
+        .collect();
+    ui.painter()
+        .add(egui::Shape::line(points, Stroke::new(1.25, color)));
 }

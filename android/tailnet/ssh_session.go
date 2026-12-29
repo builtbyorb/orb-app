@@ -14,9 +14,11 @@ import (
 type sshDial func(context.Context, string, string) (net.Conn, error)
 
 type sshUpdate struct {
-	State       string `json:"state"`
-	Fingerprint string `json:"fingerprint,omitempty"`
-	Message     string `json:"message,omitempty"`
+	State             string  `json:"state"`
+	Fingerprint       string  `json:"fingerprint,omitempty"`
+	Message           string  `json:"message,omitempty"`
+	Vitals            *vitals `json:"vitals,omitempty"`
+	VitalsUnavailable bool    `json:"vitals_unavailable,omitempty"`
 }
 
 type sshRequest struct {
@@ -133,6 +135,9 @@ func runSSH(ctx context.Context, dial sshDial, req sshRequest, trust <-chan stri
 	}
 
 	report(sshUpdate{State: "connected", Fingerprint: fingerprint})
+	sample := time.NewTimer(0)
+	defer sample.Stop()
+	var counters vitalsCounters
 	keepAlive := time.NewTicker(25 * time.Second)
 	defer keepAlive.Stop()
 	ended := make(chan struct{})
@@ -147,6 +152,28 @@ func runSSH(ctx context.Context, dial sshDial, req sshRequest, trust <-chan stri
 		case <-ended:
 			report(sshUpdate{State: "error", Message: "The SSH connection closed."})
 			return
+		case <-sample.C:
+			update := sshUpdate{State: "connected", Fingerprint: fingerprint}
+			_ = transport.SetDeadline(time.Now().Add(8 * time.Second))
+			session, err := client.NewSession()
+			var output vitalsOutput
+			if err == nil {
+				session.Stdout = &output
+				err = session.Run(readVitals)
+				_ = session.Close()
+			}
+			_ = transport.SetDeadline(time.Now().Add(45 * time.Second))
+			if err == nil {
+				var reading vitals
+				reading, counters = parseVitals(output.String(), time.Now(), counters)
+				update.Vitals = &reading
+				update.VitalsUnavailable = !counters.hasCPU && reading.RAM == nil &&
+					reading.Disk == nil && reading.GPU == nil && reading.Uptime == nil && counters.iface == ""
+			} else {
+				update.VitalsUnavailable = true
+			}
+			report(update)
+			sample.Reset(5 * time.Second)
 		case <-keepAlive.C:
 			// A negative reply is still proof the session is alive.
 			_ = transport.SetDeadline(time.Now().Add(15 * time.Second))
