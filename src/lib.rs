@@ -377,38 +377,26 @@ impl Orb {
             self.sidebar_open = false;
         }
 
-        let server_row =
+        let home_row =
             Rect::from_min_size(row.left_bottom() + vec2(0.0, 8.0), vec2(row.width(), 44.0));
-        if ui
-            .scope_builder(UiBuilder::new().max_rect(server_row), |ui| {
-                sidebar_item(ui, "Server")
-            })
-            .inner
-        {
-            ui.memory_mut(|memory| memory.surrender_focus(search_id));
-            self.sidebar_open = false;
-            self.page = Page::Server;
-        }
-
-        let home_row = Rect::from_min_size(server_row.left_bottom(), vec2(row.width(), 44.0));
-        if self.page != Page::Home
-            && ui
-                .scope_builder(UiBuilder::new().max_rect(home_row), |ui| {
-                    sidebar_item(ui, "Home")
+        let server_row = Rect::from_min_size(home_row.left_bottom(), home_row.size());
+        for (item, label, page) in [
+            (home_row, "Home", Page::Home),
+            (server_row, "Server", Page::Server),
+        ] {
+            if ui
+                .scope_builder(UiBuilder::new().max_rect(item), |ui| {
+                    sidebar_item(ui, label, self.page == page)
                 })
                 .inner
-        {
-            ui.memory_mut(|memory| memory.surrender_focus(search_id));
-            self.sidebar_open = false;
-            self.page = Page::Home;
+            {
+                ui.memory_mut(|memory| memory.surrender_focus(search_id));
+                self.sidebar_open = false;
+                self.page = page;
+            }
         }
-        let last_row = if self.page == Page::Home {
-            server_row
-        } else {
-            home_row
-        };
         let footer = Rect::from_min_max(
-            pos2(row.left(), last_row.bottom() + 8.0),
+            pos2(row.left(), server_row.bottom() + 8.0),
             pos2(row.right(), safe.bottom() - 16.0),
         );
         if footer.height() < 92.0 {
@@ -471,7 +459,7 @@ impl Orb {
         ui.add_space(4.0);
         ui.separator();
         if ui.available_height() >= 44.0 {
-            if sidebar_item(ui, "Settings") {
+            if sidebar_item(ui, "Settings", self.page == Page::Settings) {
                 ui.memory_mut(|memory| memory.surrender_focus(search_id));
                 self.sidebar_open = false;
                 self.page = Page::Settings;
@@ -480,11 +468,11 @@ impl Orb {
     }
 }
 
-fn sidebar_item(ui: &mut Ui, label: &str) -> bool {
+fn sidebar_item(ui: &mut Ui, label: &str, selected: bool) -> bool {
     let (row, response) = ui.allocate_exact_size(vec2(ui.available_width(), 44.0), Sense::click());
     response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, label));
     let pressed = response.is_pointer_button_down_on();
-    let active = response.hovered() || response.has_focus() || pressed;
+    let active = selected || response.hovered() || response.has_focus() || pressed;
     if active {
         let fill = if pressed {
             Color32::from_rgb(59, 43, 38)
@@ -567,8 +555,12 @@ impl eframe::App for Orb {
             };
         }
 
-        self.tailnet
-            .poll(ui.ctx(), &self.activity, self.page != Page::Home);
+        self.tailnet.poll(
+            ui.ctx(),
+            &self.activity,
+            self.page != Page::Home || self.servers.has_connections(),
+        );
+        self.servers.tick(ui.ctx(), self.tailnet.connected());
 
         egui::CentralPanel::default()
             .frame(Frame::central_panel(ui.style()).inner_margin(0))

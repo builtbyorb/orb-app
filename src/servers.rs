@@ -9,7 +9,7 @@ use std::{
     ffi::{CString, c_char, c_int},
     fs, io,
     path::{Path, PathBuf},
-    time::Duration,
+    time::{Duration, Instant},
 };
 use winit::platform::android::activity::AndroidApp;
 use zeroize::Zeroizing;
@@ -92,6 +92,7 @@ enum Action {
 #[serde(default)]
 struct Status {
     state: String,
+    retryable: bool,
     fingerprint: String,
     message: String,
     vitals: Option<Vitals>,
@@ -121,6 +122,9 @@ pub(super) struct Servers {
     profiles: BTreeMap<String, Profile>,
     profiles_available: bool,
     sessions: BTreeMap<String, Session>,
+    remembered: BTreeMap<String, Peer>,
+    resume_legacy: bool,
+    retry_after: BTreeMap<String, Option<Instant>>,
     feedback: Option<String>,
 }
 
@@ -138,12 +142,21 @@ impl Servers {
                 Some("Orb’s private storage is unavailable.".into()),
             ),
         };
+        let saved_path = root.as_ref().map(|path| path.join("ssh-connections.json"));
+        let resume_legacy = saved_path.as_ref().is_some_and(|path| !path.exists());
+        let remembered = saved_path
+            .and_then(|path| fs::read(path).ok())
+            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+            .unwrap_or_default();
         Self {
             screen: Screen::List,
             root,
             profiles_available: feedback.is_none(),
             profiles,
             sessions: BTreeMap::new(),
+            remembered,
+            resume_legacy,
+            retry_after: BTreeMap::new(),
             feedback,
         }
     }
@@ -164,7 +177,18 @@ impl Servers {
         match screen {
             SavedScreen::List => self.screen = Screen::List,
             SavedScreen::Configure(peer) => self.configure(peer.clone()),
-            SavedScreen::Session(peer) => self.screen = Screen::Session(peer.clone()),
+            SavedScreen::Session(peer) => {
+                if self.resume_legacy
+                    && self
+                        .profiles
+                        .get(&peer.id)
+                        .is_some_and(|profile| !profile.fingerprint.is_empty())
+                {
+                    self.remembered.insert(peer.id.clone(), peer.clone());
+                    self.save_connections();
+                }
+                self.screen = Screen::Session(peer.clone());
+            }
         }
     }
 
@@ -192,10 +216,11 @@ impl Servers {
         let Some(id) = self.displayed_peer().map(str::to_owned) else {
             return;
         };
-        if self
-            .sessions
-            .get(&id)
-            .is_some_and(|session| session.status.state != "connected")
+        if !self.remembered.contains_key(&id)
+            && self
+                .sessions
+                .get(&id)
+                .is_some_and(|session| session.status.state != "connected")
         {
             self.cancel(&id);
         }
@@ -211,6 +236,63 @@ impl Servers {
         }
     }
 
+    fn disconnect(&mut self, id: &str) {
+        self.cancel(id);
+        self.retry_after.remove(id);
+        if self.remembered.remove(id).is_some() {
+            self.save_connections();
+        }
+    }
+
+    fn save_connections(&mut self) {
+        if self.root.as_ref().is_none_or(|root| {
+            save_json(&root.join("ssh-connections.json"), &self.remembered).is_err()
+        }) {
+            self.feedback = Some("Orb couldn’t save the SSH reconnect preference.".into());
+        }
+    }
+
+    pub(super) fn has_connections(&self) -> bool {
+        !self.sessions.is_empty() || !self.remembered.is_empty()
+    }
+
+    pub(super) fn tick(&mut self, ctx: &egui::Context, tailnet_connected: bool) {
+        self.poll(ctx);
+        if self.remembered.is_empty() {
+            return;
+        }
+        ctx.request_repaint_after(Duration::from_secs(2));
+        if !tailnet_connected {
+            return;
+        }
+        let now = Instant::now();
+        for peer in known_peers() {
+            if !peer.online
+                || !self.remembered.contains_key(&peer.id)
+                || self.sessions.contains_key(&peer.id)
+                || self
+                    .retry_after
+                    .get(&peer.id)
+                    .is_some_and(|retry| retry.is_none_or(|at| at > now))
+                || matches!(&self.screen, Screen::Configure(form) if form.peer.id == peer.id)
+            {
+                continue;
+            }
+            let Some(profile) = self
+                .profiles
+                .get(&peer.id)
+                .cloned()
+                .filter(|profile| !profile.fingerprint.is_empty())
+            else {
+                self.retry_after.insert(peer.id, None);
+                continue;
+            };
+            self.retry_after
+                .insert(peer.id.clone(), Some(now + Duration::from_secs(20)));
+            self.begin(&peer, profile, &[], false, true);
+        }
+    }
+
     fn configure(&mut self, peer: Peer) {
         let profile = self.profiles.get(&peer.id);
         self.feedback = None;
@@ -223,7 +305,14 @@ impl Servers {
         });
     }
 
-    fn begin(&mut self, peer: &Peer, mut profile: Profile, password: &[u8], install: bool) {
+    fn begin(
+        &mut self,
+        peer: &Peer,
+        mut profile: Profile,
+        password: &[u8],
+        install: bool,
+        background: bool,
+    ) {
         if !self.profiles_available {
             self.feedback = Some(
                 "Orb couldn’t read the saved SSH settings. No SSH credentials were sent.".into(),
@@ -235,7 +324,11 @@ impl Servers {
             return;
         };
         let path = root.join("orb-ed25519");
-        if ssh_identity::ensure_public_key(&path).is_err() {
+        if background && !path.is_file() {
+            self.retry_after.insert(peer.id.clone(), None);
+            return;
+        }
+        if !background && ssh_identity::ensure_public_key(&path).is_err() {
             self.feedback = Some("Couldn’t load or create Orb’s SSH key in Settings.".into());
             return;
         }
@@ -266,7 +359,9 @@ impl Servers {
             })
         };
         if start() == Some(1) {
-            self.feedback = None;
+            if !background {
+                self.feedback = None;
+            }
             self.sessions.insert(
                 peer.id.clone(),
                 Session {
@@ -280,24 +375,25 @@ impl Servers {
                     history: History::default(),
                 },
             );
-            if !install {
+            if !install && !background {
                 self.screen = Screen::Session(peer.clone());
             }
-        } else {
+        } else if !background {
             self.feedback =
                 Some("Couldn’t start SSH. Check that the device is online and try again.".into());
         }
     }
 
-    fn poll(&mut self, ui: &Ui) {
+    fn poll(&mut self, ctx: &egui::Context) {
         let displayed = self.displayed_peer().map(str::to_owned);
         let mut completed = Vec::new();
         let mut profiles_changed = false;
+        let mut connections_changed = false;
         for (id, session) in &mut self.sessions {
             let Ok(id_c) = CString::new(id.as_str()) else {
                 continue;
             };
-            ui.ctx().request_repaint_after(Duration::from_millis(
+            ctx.request_repaint_after(Duration::from_millis(
                 if session.status.state == "connected" {
                     750
                 } else {
@@ -325,6 +421,21 @@ impl Servers {
                             profiles_changed = true;
                         }
                     }
+                    if session.status.state == "connected"
+                        && !session.profile.fingerprint.is_empty()
+                    {
+                        self.retry_after.remove(id);
+                        if !self.remembered.contains_key(id) {
+                            self.remembered.insert(
+                                id.clone(),
+                                Peer {
+                                    online: false,
+                                    ..session.peer.clone()
+                                },
+                            );
+                            connections_changed = true;
+                        }
+                    }
                     if session.status.state == "installed" {
                         completed.push(id.clone());
                         if displayed.as_ref() == Some(id) {
@@ -336,6 +447,13 @@ impl Servers {
                 }
                 "error" | "idle" => {
                     completed.push(id.clone());
+                    if self.remembered.contains_key(id) {
+                        let retry = (session.status.state == "idle" || session.status.retryable)
+                            .then(|| Instant::now() + Duration::from_secs(10));
+                        if retry.is_none() || !self.retry_after.contains_key(id) {
+                            self.retry_after.insert(id.clone(), retry);
+                        }
+                    }
                     let message = if session.status.message.is_empty() {
                         "The SSH connection ended."
                     } else {
@@ -358,10 +476,12 @@ impl Servers {
             self.feedback =
                 Some("SSH sign-in worked, but Orb couldn’t save the connection settings.".into());
         }
+        if connections_changed {
+            self.save_connections();
+        }
     }
 
     pub fn show(&mut self, ui: &mut Ui, tailnet_connected: bool) {
-        self.poll(ui);
         if let Some(message) = &self.feedback {
             ui.colored_label(MUTED, message);
             ui.add_space(8.0);
@@ -375,7 +495,7 @@ impl Servers {
                     .values()
                     .filter(|session| session.status.state == "connected")
                     .peekable();
-                if peers.is_empty() && connected.peek().is_none() {
+                if peers.is_empty() && self.remembered.is_empty() && connected.peek().is_none() {
                     ui.label(if tailnet_connected {
                         "No Tailscale devices are visible to Orb."
                     } else {
@@ -386,14 +506,35 @@ impl Servers {
                 let mut other = peers
                     .iter()
                     .filter(|peer| {
-                        self.sessions
-                            .get(&peer.id)
-                            .is_none_or(|session| session.status.state != "connected")
+                        !self.remembered.contains_key(&peer.id)
+                            && self
+                                .sessions
+                                .get(&peer.id)
+                                .is_none_or(|session| session.status.state != "connected")
                     })
                     .peekable();
-                let has_connected = connected.peek().is_some();
+                let has_connected = connected.peek().is_some() || !self.remembered.is_empty();
                 for session in connected {
-                    action = peer_card(ui, &session.peer, true, true).or(action);
+                    action = peer_card(ui, &session.peer, true, None, true).or(action);
+                    ui.add_space(8.0);
+                }
+                for (id, saved) in &self.remembered {
+                    if self
+                        .sessions
+                        .get(id)
+                        .is_some_and(|session| session.status.state == "connected")
+                    {
+                        continue;
+                    }
+                    let peer = peers.iter().find(|peer| &peer.id == id).unwrap_or(saved);
+                    let label = if self.retry_after.get(id).is_some_and(Option::is_none) {
+                        "Reconnect paused"
+                    } else if self.sessions.contains_key(id) {
+                        "Reconnecting"
+                    } else {
+                        "Waiting to reconnect"
+                    };
+                    action = peer_card(ui, peer, false, Some(label), true).or(action);
                     ui.add_space(8.0);
                 }
                 if has_connected && other.peek().is_some() {
@@ -401,8 +542,9 @@ impl Servers {
                     ui.add_space(6.0);
                 }
                 for peer in other {
-                    action = peer_card(ui, peer, false, !self.sessions.contains_key(&peer.id))
-                        .or(action);
+                    action =
+                        peer_card(ui, peer, false, None, !self.sessions.contains_key(&peer.id))
+                            .or(action);
                     ui.add_space(8.0);
                 }
             }
@@ -489,15 +631,22 @@ impl Servers {
                             "SSH is disconnected."
                         },
                     );
-                    if action_button(
-                        ui,
-                        120.0,
-                        "Reconnect",
-                        true,
-                        tailnet_connected && peer.online,
-                    ) {
-                        action = Some(Action::Connect(peer.clone()));
-                    }
+                    let width = (ui.available_width() - 8.0) / 2.0;
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 8.0;
+                        if action_button(ui, width, "Configure", false, true) {
+                            action = Some(Action::Configure(peer.clone()));
+                        }
+                        if action_button(
+                            ui,
+                            width,
+                            "Reconnect",
+                            true,
+                            tailnet_connected && peer.online,
+                        ) {
+                            action = Some(Action::Connect(peer.clone()));
+                        }
+                    });
                 }
             }
         }
@@ -506,13 +655,13 @@ impl Servers {
             Some(Action::Configure(peer)) => self.configure(peer),
             Some(Action::OpenSession(peer)) => self.screen = Screen::Session(peer),
             Some(Action::Disconnect(id)) => {
-                self.cancel(&id);
                 self.feedback = None;
+                self.disconnect(&id);
                 self.screen = Screen::List;
             }
             Some(Action::Connect(peer)) => {
                 if let Some(profile) = self.profiles.get(&peer.id).cloned() {
-                    self.begin(&peer, profile, &[], false);
+                    self.begin(&peer, profile, &[], false, false);
                 } else {
                     self.configure(peer);
                 }
@@ -523,7 +672,7 @@ impl Servers {
                 password,
                 install,
             }) => {
-                self.begin(&peer, profile, password.as_bytes(), install);
+                self.begin(&peer, profile, password.as_bytes(), install, false);
             }
             None => {}
         }
@@ -535,8 +684,8 @@ impl Servers {
                 "working" => {
                     ui.colored_label(MUTED, &session.status.message);
                     if ui.button("Cancel").clicked() {
-                        self.cancel(&id);
                         self.feedback = Some("SSH connection canceled.".into());
+                        self.disconnect(&id);
                     }
                 }
                 "verify" if ui.is_enabled() => {
@@ -578,6 +727,16 @@ impl Servers {
             if let Some(session) = self.sessions.get_mut(id) {
                 session.status.state = "working".into();
                 session.status.message = "Signing in…".into();
+            }
+        }
+    }
+}
+
+impl Drop for Servers {
+    fn drop(&mut self) {
+        for id in self.sessions.keys() {
+            if let Ok(id) = CString::new(id.as_str()) {
+                unsafe { OrbSSHCancel(id.as_ptr()) };
             }
         }
     }
@@ -642,20 +801,28 @@ fn field(ui: &mut Ui, label: &str, value: &mut String, hint: &str, secret: bool)
     ui.add_space(8.0);
 }
 
-fn peer_card(ui: &mut Ui, peer: &Peer, connected: bool, enabled: bool) -> Option<Action> {
+fn peer_card(
+    ui: &mut Ui,
+    peer: &Peer,
+    connected: bool,
+    reconnect: Option<&str>,
+    enabled: bool,
+) -> Option<Action> {
     Frame::NONE
         .fill(Color32::from_rgb(22, 22, 27))
         .stroke(Stroke::new(1.0, Color32::from_gray(49)))
         .corner_radius(12.0)
         .inner_margin(Margin::same(12))
         .show(ui, |ui| {
-            device_header(ui, peer, connected);
+            device_header_with_status(ui, peer, connected, reconnect);
             ui.add_space(8.0);
             let width = (ui.available_width() - 8.0) / 2.0;
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 8.0;
                 let (left, right) = if connected {
                     ("Vitals", "Disconnect")
+                } else if reconnect.is_some() {
+                    ("Details", "Disconnect")
                 } else {
                     ("Configure", "Connect")
                 };
@@ -665,16 +832,16 @@ fn peer_card(ui: &mut Ui, peer: &Peer, connected: bool, enabled: bool) -> Option
                     width,
                     right,
                     true,
-                    enabled && (connected || peer.online),
+                    enabled && (connected || reconnect.is_some() || peer.online),
                 );
                 if left_clicked {
-                    Some(if connected {
+                    Some(if connected || reconnect.is_some() {
                         Action::OpenSession(peer.clone())
                     } else {
                         Action::Configure(peer.clone())
                     })
                 } else if right_clicked {
-                    Some(if connected {
+                    Some(if connected || reconnect.is_some() {
                         Action::Disconnect(peer.id.clone())
                     } else {
                         Action::Connect(peer.clone())
@@ -689,6 +856,10 @@ fn peer_card(ui: &mut Ui, peer: &Peer, connected: bool, enabled: bool) -> Option
 }
 
 fn device_header(ui: &mut Ui, peer: &Peer, connected: bool) {
+    device_header_with_status(ui, peer, connected, None);
+}
+
+fn device_header_with_status(ui: &mut Ui, peer: &Peer, connected: bool, reconnect: Option<&str>) {
     let (row, _) = ui.allocate_exact_size(vec2(ui.available_width(), 42.0), Sense::hover());
     let center = row.left_center() + vec2(12.0, 0.0);
     for y in [-5.0, 5.0] {
@@ -700,12 +871,22 @@ fn device_header(ui: &mut Ui, peer: &Peer, connected: bool) {
     }
     let status = if connected {
         "SSH connected"
+    } else if let Some(status) = reconnect {
+        status
     } else if peer.online {
         "Online"
     } else {
         "Offline"
     };
-    let status_position = row.right_center() + vec2(0.0, if connected { 9.0 } else { 0.0 });
+    let status_position = row.right_center()
+        + vec2(
+            0.0,
+            if connected || reconnect.is_some() {
+                9.0
+            } else {
+                0.0
+            },
+        );
     let right = ui.painter().text(
         status_position,
         Align2::RIGHT_CENTER,
@@ -733,7 +914,7 @@ fn device_header(ui: &mut Ui, peer: &Peer, connected: bool) {
         (&peer.ip, 9.0, FontId::monospace(11.0), MUTED),
     ] {
         let mut job = egui::text::LayoutJob::simple_singleline(text.clone(), font, color);
-        let end = if connected && y < 0.0 {
+        let end = if (connected || reconnect.is_some()) && y < 0.0 {
             row.right()
         } else {
             right.left() - 19.0

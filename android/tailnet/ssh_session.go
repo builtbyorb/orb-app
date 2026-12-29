@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"errors"
+	"io"
 	"net"
 	"os"
 	"strings"
@@ -13,8 +14,11 @@ import (
 
 type sshDial func(context.Context, string, string) (net.Conn, error)
 
+type sshDialError struct{ error }
+
 type sshUpdate struct {
 	State             string         `json:"state"`
+	Retryable         bool           `json:"retryable,omitempty"`
 	Fingerprint       string         `json:"fingerprint,omitempty"`
 	Message           string         `json:"message,omitempty"`
 	Vitals            *vitals        `json:"vitals,omitempty"`
@@ -103,7 +107,11 @@ func runSSH(ctx context.Context, dial sshDial, req sshRequest, trust <-chan stri
 			message = "Couldn’t connect with Orb’s key. Check the server or run Configure again."
 		}
 		if ctx.Err() == nil {
-			report(sshUpdate{State: "error", Message: message})
+			var networkError net.Error
+			var dialError sshDialError
+			retryable := rejection == "" && (errors.As(err, &dialError) || errors.As(err, &networkError) ||
+				errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF))
+			report(sshUpdate{State: "error", Message: message, Retryable: retryable})
 		}
 		return
 	}
@@ -153,7 +161,7 @@ func runSSH(ctx context.Context, dial sshDial, req sshRequest, trust <-chan stri
 		case <-ctx.Done():
 			return
 		case <-ended:
-			report(sshUpdate{State: "error", Message: "The SSH connection closed."})
+			report(sshUpdate{State: "error", Retryable: true, Message: "The SSH connection closed."})
 			return
 		case action := <-req.desktop:
 			_ = transport.SetDeadline(time.Now().Add(3 * time.Minute))
@@ -186,7 +194,7 @@ func runSSH(ctx context.Context, dial sshDial, req sshRequest, trust <-chan stri
 			// A negative reply is still proof the session is alive.
 			_ = transport.SetDeadline(time.Now().Add(15 * time.Second))
 			if _, _, err := client.SendRequest("keepalive@openssh.com", true, nil); err != nil {
-				report(sshUpdate{State: "error", Message: "The SSH connection was interrupted."})
+				report(sshUpdate{State: "error", Retryable: true, Message: "The SSH connection was interrupted."})
 				return
 			}
 			_ = transport.SetDeadline(time.Now().Add(45 * time.Second))
@@ -202,7 +210,7 @@ func openSSH(
 	conn, err := dial(dialCtx, "tcp", address)
 	cancel()
 	if err != nil {
-		return nil, nil, nil, err
+		return nil, nil, nil, sshDialError{err}
 	}
 	stop := context.AfterFunc(ctx, func() { _ = conn.Close() })
 	release := func() { stop(); _ = conn.Close() }

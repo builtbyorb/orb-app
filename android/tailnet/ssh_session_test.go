@@ -178,7 +178,7 @@ func TestSSHSetupAndHostVerification(t *testing.T) {
 
 	attempts := passwords.Load()
 	reports, _, stop = start(true, "SHA256:wrong")
-	if result := waitFor(reports, "error"); !strings.Contains(result.Message, "host key changed") || passwords.Load() != attempts {
+	if result := waitFor(reports, "error"); !strings.Contains(result.Message, "host key changed") || result.Retryable || passwords.Load() != attempts {
 		t.Fatal("host key mismatch did not block password authentication")
 	}
 	stop()
