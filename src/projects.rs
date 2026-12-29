@@ -195,7 +195,6 @@ struct Chat {
     pending: Option<(u64, String)>,
     attempt: Option<(String, bool, String)>,
     permission: &'static str,
-    confirm_full: bool,
     choosing_model: bool,
     keep_draft_focus: bool,
     viewer_wait: Option<(String, Instant)>,
@@ -233,7 +232,6 @@ impl Chat {
             pending: None,
             attempt: None,
             permission: "read",
-            confirm_full: false,
             choosing_model: false,
             keep_draft_focus: false,
             viewer_wait: None,
@@ -905,7 +903,6 @@ fn desktop_selector(
     if target != draft.desktop {
         draft.desktop = target;
         chat.permission = "read";
-        chat.confirm_full = false;
         chat.viewer_wait = None;
     } else if open && let Some(item) = selected {
         if item.state == "running" || desktops::request(host, &json!({"op":"start","id":item.id})) {
@@ -1140,9 +1137,6 @@ fn chat_view(ui: &mut Ui, chat: &mut Chat, draft: &mut Draft, save_error: bool) 
                                 Button::new(permission_label(chat.permission)).truncate(),
                             )
                             .on_hover_text("Permissions");
-                        if permissions.clicked() {
-                            chat.confirm_full = false;
-                        }
                         let permissions_open = composer_popup(
                             &permissions,
                             ui,
@@ -1515,19 +1509,9 @@ fn composer_permissions(ui: &mut Ui, chat: &mut Chat) {
             Some(detail),
             chat.permission == mode,
         ) {
-            if mode == "full" && chat.permission != "full" {
-                chat.confirm_full = true;
-            } else {
-                chat.permission = mode;
-                chat.confirm_full = false;
-                ui.close();
-            }
+            chat.permission = mode;
+            ui.close();
         }
-    }
-    if chat.confirm_full && ui.button("Enable Full access").clicked() {
-        chat.permission = "full";
-        chat.confirm_full = false;
-        ui.close();
     }
 }
 
