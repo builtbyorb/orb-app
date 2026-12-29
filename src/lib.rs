@@ -1,5 +1,6 @@
 #![cfg(target_os = "android")]
 
+mod servers;
 mod ssh_identity;
 mod ssh_key_card;
 mod tailnet;
@@ -112,6 +113,8 @@ struct Orb {
     update: Update,
     sidebar_open: bool,
     settings_open: bool,
+    servers_open: bool,
+    servers: servers::Servers,
     tailnet: tailnet::Tailnet,
     ssh_key: ssh_key_card::SshKeyCard,
     search: String,
@@ -167,7 +170,12 @@ impl Orb {
         })
     }
 
-    fn settings(&mut self, ui: &mut Ui, screen: Rect, safe: Rect) {
+    fn secondary_page(&mut self, ui: &mut Ui, screen: Rect, safe: Rect) {
+        let title = if self.servers_open {
+            self.servers.title()
+        } else {
+            "Settings"
+        };
         let header = Rect::from_min_max(
             pos2(screen.left(), safe.top()),
             pos2(screen.right(), safe.top() + 54.0),
@@ -182,7 +190,7 @@ impl Orb {
         ui.painter().text(
             header.center(),
             Align2::CENTER_CENTER,
-            "Settings",
+            title,
             egui::FontId::proportional(18.0),
             ui.visuals().strong_text_color(),
         );
@@ -204,8 +212,11 @@ impl Orb {
                     || input.consume_key(Modifiers::NONE, Key::BrowserBack)
             })
         {
-            self.settings_open = false;
-            self.sidebar_open = true;
+            if !self.servers_open || self.servers.back() {
+                self.settings_open = false;
+                self.servers_open = false;
+                self.sidebar_open = true;
+            }
             return;
         }
 
@@ -219,8 +230,13 @@ impl Orb {
                 .layout(Layout::top_down(Align::Min)),
             |ui| {
                 egui::ScrollArea::vertical()
+                    .id_salt(title)
                     .auto_shrink([false, true])
                     .show(ui, |ui| {
+                        if self.servers_open {
+                            self.servers.show(ui, self.tailnet.connected());
+                            return;
+                        }
                         self.tailnet.show(ui);
                         ui.add_space(12.0);
                         self.ssh_key.show(ui, &self.activity);
@@ -307,8 +323,21 @@ impl Orb {
             self.sidebar_open = false;
         }
 
+        let server_row =
+            Rect::from_min_size(row.left_bottom() + vec2(0.0, 8.0), vec2(row.width(), 44.0));
+        if ui
+            .scope_builder(UiBuilder::new().max_rect(server_row), |ui| {
+                sidebar_item(ui, "Server")
+            })
+            .inner
+        {
+            ui.memory_mut(|memory| memory.surrender_focus(search_id));
+            self.sidebar_open = false;
+            self.servers_open = true;
+        }
+
         let footer = Rect::from_min_max(
-            pos2(row.left(), row.bottom() + 8.0),
+            pos2(row.left(), server_row.bottom() + 8.0),
             pos2(row.right(), safe.bottom() - 16.0),
         );
         if footer.height() < 92.0 {
@@ -371,7 +400,7 @@ impl Orb {
         ui.add_space(4.0);
         ui.separator();
         if ui.available_height() >= 44.0 {
-            if settings_row(ui) {
+            if sidebar_item(ui, "Settings") {
                 self.sidebar_open = false;
                 self.settings_open = true;
             }
@@ -379,9 +408,9 @@ impl Orb {
     }
 }
 
-fn settings_row(ui: &mut Ui) -> bool {
+fn sidebar_item(ui: &mut Ui, label: &str) -> bool {
     let (row, response) = ui.allocate_exact_size(vec2(ui.available_width(), 44.0), Sense::click());
-    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, "Settings"));
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, label));
     let pressed = response.is_pointer_button_down_on();
     let active = response.hovered() || response.has_focus() || pressed;
     if active {
@@ -395,20 +424,29 @@ fn settings_row(ui: &mut Ui) -> bool {
     let tint = if active { SIDEBAR_ACCENT } else { SIDEBAR_TEXT };
     let center = row.left_center() + vec2(14.0, 0.0);
     let stroke = Stroke::new(1.5, tint);
-    let mut outline = Vec::with_capacity(32);
-    for tooth in 0..8 {
-        for (offset, radius) in [(-0.30, 7.0), (-0.18, 9.0), (0.18, 9.0), (0.30, 7.0)] {
-            let angle = tooth as f32 * std::f32::consts::FRAC_PI_4 + offset;
-            outline.push(center + vec2(angle.cos(), angle.sin()) * radius);
+    if label == "Server" {
+        for y in [-5.0, 5.0] {
+            let tray = Rect::from_center_size(center + vec2(0.0, y), vec2(19.0, 8.0));
+            ui.painter()
+                .rect_stroke(tray, 2.0, stroke, StrokeKind::Inside);
+            ui.painter()
+                .circle_filled(tray.right_center() - vec2(4.0, 0.0), 1.1, tint);
         }
+    } else {
+        let mut outline = Vec::with_capacity(32);
+        for tooth in 0..8 {
+            for (offset, radius) in [(-0.30, 7.0), (-0.18, 9.0), (0.18, 9.0), (0.30, 7.0)] {
+                let angle = tooth as f32 * std::f32::consts::FRAC_PI_4 + offset;
+                outline.push(center + vec2(angle.cos(), angle.sin()) * radius);
+            }
+        }
+        ui.painter().add(egui::Shape::closed_line(outline, stroke));
+        ui.painter().circle_stroke(center, 3.0, stroke);
     }
-    ui.painter().add(egui::Shape::closed_line(outline, stroke));
-    ui.painter().circle_stroke(center, 3.0, stroke);
-    let label = Rect::from_min_max(row.min + vec2(36.0, 0.0), row.max);
     ui.painter().text(
-        label.left_center(),
+        row.left_center() + vec2(36.0, 0.0),
         Align2::LEFT_CENTER,
-        "Settings",
+        label,
         egui::FontId::proportional(15.0),
         tint,
     );
@@ -446,8 +484,11 @@ impl eframe::App for Orb {
             };
         }
 
-        self.tailnet
-            .poll(ui.ctx(), &self.activity, self.settings_open);
+        self.tailnet.poll(
+            ui.ctx(),
+            &self.activity,
+            self.settings_open || self.servers_open,
+        );
 
         egui::CentralPanel::default()
             .frame(Frame::central_panel(ui.style()).inner_margin(0))
@@ -467,8 +508,8 @@ impl eframe::App for Orb {
                     pos2(screen.left(), screen.top() + top),
                     pos2(screen.right(), screen.bottom() - bottom),
                 );
-                if self.settings_open {
-                    self.settings(ui, screen, safe);
+                if self.settings_open || self.servers_open {
+                    self.secondary_page(ui, screen, safe);
                     return;
                 }
                 ui.painter().text(
@@ -553,10 +594,12 @@ fn android_main(activity: AndroidApp) {
             Ok(Box::new(Orb {
                 tailnet: tailnet::Tailnet::new(&activity),
                 ssh_key: ssh_key_card::SshKeyCard::new(&activity),
+                servers: servers::Servers::new(&activity),
                 activity,
                 update: Update::Idle,
                 sidebar_open: false,
                 settings_open: false,
+                servers_open: false,
                 search: String::new(),
             }))
         }),

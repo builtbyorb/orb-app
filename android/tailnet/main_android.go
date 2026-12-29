@@ -26,6 +26,8 @@ type status struct {
 }
 
 type connection struct {
+	ctx    context.Context
+	node   *tsnet.Server
 	cancel context.CancelFunc
 	wake   chan struct{}
 	login  chan struct{}
@@ -95,7 +97,7 @@ func OrbStart(dir *C.char) C.int {
 		return 1
 	}
 	ctx, cancel := context.WithCancel(context.Background())
-	run := &connection{cancel: cancel, wake: make(chan struct{}, 1), login: make(chan struct{}, 1)}
+	run := &connection{ctx: ctx, cancel: cancel, wake: make(chan struct{}, 1), login: make(chan struct{}, 1)}
 	current = run
 	snapshot = status{State: "connecting"}
 	go run.connect(ctx, root)
@@ -139,6 +141,7 @@ func (run *connection) connect(ctx context.Context, root string) {
 		defer mu.Unlock()
 		monitor = nil
 		current = nil
+		peers = nil
 		snapshot = status{State: "error"}
 		if ctx.Err() != nil {
 			snapshot = status{State: "disconnected"}
@@ -167,17 +170,22 @@ func (run *connection) connect(ctx context.Context, root string) {
 	defer node.Close()
 	mu.Lock()
 	monitor = node.Sys().NetMon.Get()
+	run.node = node
 	mu.Unlock()
 
 	timer := time.NewTicker(2 * time.Second)
 	defer timer.Stop()
 	for ctx.Err() == nil {
 		check, cancel := context.WithTimeout(ctx, 4*time.Second)
-		info, err := client.StatusWithoutPeers(check)
+		info, err := client.Status(check)
 		cancel()
 		mu.Lock()
 		if ctx.Err() == nil {
 			snapshot = describe(info, err, len(links) > 0)
+			peers = nil
+			if snapshot.State == "connected" {
+				peers = visiblePeers(info)
+			}
 		}
 		mu.Unlock()
 		select {

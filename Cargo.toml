@@ -1,6 +1,6 @@
 [package]
 name = "orb-app"
-version = "0.1.4"
+version = "0.1.5"
 edition = "2024"
 license = "MIT"
 repository = "https://github.com/builtbyorb/orb-app"
@@ -19,6 +19,7 @@ ssh-key = { version = "0.6.7", default-features = false, features = ["std", "ed2
 tempfile = "3"
 ureq = { version = "2.12", default-features = false, features = ["tls"] }
 winit = "0.30"
+zeroize = "1"
 
 [profile.release]
 strip = "symbols"

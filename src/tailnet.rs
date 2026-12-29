@@ -190,6 +190,10 @@ impl Tailnet {
         }
     }
 
+    pub fn connected(&self) -> bool {
+        self.status.state == State::Connected
+    }
+
     pub fn show(&mut self, ui: &mut Ui) {
         let accent = Color32::from_rgb(255, 193, 142);
         Frame::NONE
