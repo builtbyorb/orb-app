@@ -108,12 +108,20 @@ public final class OrbActivity extends NativeActivity {
     }
 
     public boolean copySshPublicKey(String key) {
+        return key.startsWith("ssh-ed25519 ") && copyText("Orb SSH public key", key);
+    }
+
+    public boolean copyChatMessage(String text) {
+        return copyText("Orb chat message", text);
+    }
+
+    private boolean copyText(String label, String text) {
         ClipboardManager clipboard = getSystemService(ClipboardManager.class);
-        if (clipboard == null || !key.startsWith("ssh-ed25519 ")) {
+        if (clipboard == null) {
             return false;
         }
         try {
-            clipboard.setPrimaryClip(ClipData.newPlainText("Orb SSH public key", key));
+            clipboard.setPrimaryClip(ClipData.newPlainText(label, text));
             return true;
         } catch (RuntimeException error) {
             return false;

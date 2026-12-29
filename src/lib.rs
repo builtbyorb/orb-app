@@ -1,6 +1,7 @@
 #![cfg(target_os = "android")]
 
 mod desktops;
+mod projects;
 mod servers;
 mod ssh_identity;
 mod ssh_key_card;
@@ -118,6 +119,7 @@ fn check_update() -> Update {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Page {
     Home,
+    Projects,
     Server,
     Desktops,
     Settings,
@@ -128,6 +130,7 @@ enum Page {
 enum SavedPage {
     #[default]
     Home,
+    Projects,
     Server(servers::SavedScreen),
     Desktops,
     Settings,
@@ -151,6 +154,7 @@ struct Orb {
     last_page: SavedPage,
     servers: servers::Servers,
     desktops: desktops::Desktops,
+    projects: projects::Projects,
     tailnet: tailnet::Tailnet,
     ssh_key: ssh_key_card::SshKeyCard,
     search: String,
@@ -160,6 +164,7 @@ impl Orb {
     fn remember_page(&mut self) {
         let current = match self.page {
             Page::Home => SavedPage::Home,
+            Page::Projects => SavedPage::Projects,
             Page::Server => SavedPage::Server(self.servers.saved_screen()),
             Page::Desktops => SavedPage::Desktops,
             Page::Settings => SavedPage::Settings,
@@ -172,6 +177,22 @@ impl Orb {
             }
             self.last_page = current;
         }
+    }
+
+    fn copy_chat_message(&self, text: &str) -> jni::errors::Result<bool> {
+        let vm = unsafe { jni::JavaVM::from_raw(self.activity.vm_as_ptr().cast()) };
+        let raw = self.activity.activity_as_ptr() as jni::sys::jobject;
+        vm.attach_current_thread(|env| {
+            let activity = unsafe { env.as_cast_raw::<JObject>(&raw)? };
+            let text = env.new_string(text)?;
+            env.call_method(
+                activity,
+                jni_str!("copyChatMessage"),
+                jni_sig!("(Ljava/lang/String;)Z"),
+                &[(&text).into()],
+            )?
+            .z()
+        })
     }
 
     fn start_update(&self, url: &str, sha256: &str, size: i64) -> jni::errors::Result<()> {
@@ -288,8 +309,19 @@ impl Orb {
     }
 
     fn secondary_page(&mut self, ui: &mut Ui, screen: Rect, safe: Rect, drawer_visible: bool) {
-        if self.page == Page::Desktops && self.desktops.viewer.is_some() {
+        if matches!(self.page, Page::Desktops | Page::Projects) && self.desktops.viewer.is_some() {
             self.desktop_viewer(ui, safe);
+            return;
+        }
+        if self.page == Page::Projects {
+            self.projects.show(
+                ui,
+                safe,
+                drawer_visible,
+                &mut self.sidebar_open,
+                &mut self.desktops,
+                &self.servers.connected_hosts(),
+            );
             return;
         }
         let title = match self.page {
@@ -466,10 +498,12 @@ impl Orb {
 
         let home_row =
             Rect::from_min_size(row.left_bottom() + vec2(0.0, 8.0), vec2(row.width(), 44.0));
-        let server_row = Rect::from_min_size(home_row.left_bottom(), home_row.size());
+        let projects_row = Rect::from_min_size(home_row.left_bottom(), home_row.size());
+        let server_row = Rect::from_min_size(projects_row.left_bottom(), home_row.size());
         let desktop_row = Rect::from_min_size(server_row.left_bottom(), home_row.size());
         for (item, label, page) in [
             (home_row, "Home", Page::Home),
+            (projects_row, "Projects", Page::Projects),
             (server_row, "Server", Page::Server),
             (desktop_row, "Desktops", Page::Desktops),
         ] {
@@ -583,6 +617,18 @@ fn sidebar_item(ui: &mut Ui, label: &str, selected: bool) -> bool {
         }
     } else if label == "Desktops" {
         desktops::paint_monitor(ui, center, tint);
+    } else if label == "Projects" {
+        ui.painter().add(egui::Shape::closed_line(
+            vec![
+                center + vec2(-9.0, -6.0),
+                center + vec2(-2.0, -6.0),
+                center + vec2(1.0, -3.0),
+                center + vec2(9.0, -3.0),
+                center + vec2(9.0, 7.0),
+                center + vec2(-9.0, 7.0),
+            ],
+            stroke,
+        ));
     } else if label == "Home" {
         ui.painter().add(egui::Shape::closed_line(
             vec![
@@ -652,6 +698,8 @@ impl eframe::App for Orb {
             self.page != Page::Home || self.servers.has_connections(),
         );
         self.servers.tick(ui.ctx(), self.tailnet.connected());
+        self.projects
+            .poll(ui.ctx(), &self.servers.connected_hosts());
 
         egui::CentralPanel::default()
             .frame(Frame::central_panel(ui.style()).inner_margin(0))
@@ -706,6 +754,11 @@ impl eframe::App for Orb {
                     self.sidebar(ui, screen, safe, progress);
                 }
             });
+        if let Some(text) = self.projects.take_copy()
+            && !self.copy_chat_message(&text).unwrap_or(false)
+        {
+            ui.ctx().copy_text(text);
+        }
         self.remember_page();
     }
 }
@@ -796,6 +849,7 @@ fn android_main(activity: AndroidApp) {
             let mut servers = servers::Servers::new(&activity);
             let page = match &last_page {
                 SavedPage::Home => Page::Home,
+                SavedPage::Projects => Page::Projects,
                 SavedPage::Server(screen) => {
                     servers.restore_screen(screen);
                     Page::Server
@@ -808,6 +862,7 @@ fn android_main(activity: AndroidApp) {
                 ssh_key: ssh_key_card::SshKeyCard::new(&activity),
                 servers,
                 desktops: desktops::Desktops::default(),
+                projects: projects::Projects::new(activity.internal_data_path()),
                 activity,
                 update: Update::Idle,
                 sidebar_open: false,

@@ -27,21 +27,21 @@ unsafe extern "C" {
 }
 
 #[derive(Deserialize)]
-struct Desktop {
-    id: String,
-    name: String,
-    state: String,
+pub(super) struct Desktop {
+    pub id: String,
+    pub name: String,
+    pub state: String,
 }
 
 #[derive(Default, Deserialize)]
 #[serde(default)]
-struct Inventory {
-    state: String,
-    message: String,
-    items: Vec<Desktop>,
+pub(super) struct Inventory {
+    pub state: String,
+    pub message: String,
+    pub items: Vec<Desktop>,
 }
 
-fn request(host: &str, message: &Value) -> bool {
+pub(super) fn request(host: &str, message: &Value) -> bool {
     let Ok(host) = CString::new(host) else {
         return false;
     };
@@ -51,7 +51,7 @@ fn request(host: &str, message: &Value) -> bool {
     unsafe { OrbDesktopsRequest(host.as_ptr(), message.as_ptr()) == 1 }
 }
 
-fn inventory(host: &str) -> Option<Inventory> {
+pub(super) fn inventory(host: &str) -> Option<Inventory> {
     let host = CString::new(host).ok()?;
     crate::servers::native_json(|buf, size| unsafe { OrbDesktopsStatus(host.as_ptr(), buf, size) })
 }
@@ -340,7 +340,7 @@ impl Drop for Viewer {
 }
 
 impl Viewer {
-    fn open(peer: &str, host: &str, desktop: &Desktop, ctx: &Context) -> Option<Self> {
+    pub(super) fn open(peer: &str, host: &str, desktop: &Desktop, ctx: &Context) -> Option<Self> {
         let peer = CString::new(peer).ok()?;
         let desktop_id = CString::new(desktop.id.as_str()).ok()?;
         let id = unsafe { OrbViewStart(peer.as_ptr(), desktop_id.as_ptr()) };
