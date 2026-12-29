@@ -252,6 +252,14 @@ impl Servers {
         }
     }
 
+    pub(super) fn connected_hosts(&self) -> Vec<(String, String)> {
+        self.sessions
+            .values()
+            .filter(|session| session.status.state == "connected")
+            .map(|session| (session.peer.id.clone(), session.peer.name.clone()))
+            .collect()
+    }
+
     pub(super) fn has_connections(&self) -> bool {
         !self.sessions.is_empty() || !self.remembered.is_empty()
     }
@@ -860,7 +868,9 @@ fn server_notice(ui: &mut Ui, state: &TailnetState, peers_ready: bool) -> bool {
     open_settings
 }
 
-fn native_json<T: DeserializeOwned>(read: impl Fn(*mut c_char, c_int) -> c_int) -> Option<T> {
+pub(super) fn native_json<T: DeserializeOwned>(
+    read: impl Fn(*mut c_char, c_int) -> c_int,
+) -> Option<T> {
     let mut buf = vec![0u8; 4096];
     loop {
         let count = read(buf.as_mut_ptr().cast(), c_int::try_from(buf.len()).ok()?);

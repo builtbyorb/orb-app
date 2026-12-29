@@ -27,6 +27,7 @@ type sshUpdate struct {
 }
 
 type sshRequest struct {
+	clientReady                     func(*ssh.Client)
 	address, user, identity, pinned string
 	password                        []byte
 	install                         bool
@@ -145,6 +146,9 @@ func runSSH(ctx context.Context, dial sshDial, req sshRequest, trust <-chan stri
 		return
 	}
 
+	if req.clientReady != nil {
+		req.clientReady(client)
+	}
 	report(sshUpdate{State: "connected", Fingerprint: fingerprint})
 	sample := time.NewTimer(0)
 	defer sample.Stop()

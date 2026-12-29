@@ -1,5 +1,6 @@
 #![cfg(target_os = "android")]
 
+mod desktops;
 mod servers;
 mod ssh_identity;
 mod ssh_key_card;
@@ -118,6 +119,7 @@ fn check_update() -> Update {
 enum Page {
     Home,
     Server,
+    Desktops,
     Settings,
 }
 
@@ -127,6 +129,7 @@ enum SavedPage {
     #[default]
     Home,
     Server(servers::SavedScreen),
+    Desktops,
     Settings,
 }
 
@@ -147,6 +150,7 @@ struct Orb {
     page_path: Option<PathBuf>,
     last_page: SavedPage,
     servers: servers::Servers,
+    desktops: desktops::Desktops,
     tailnet: tailnet::Tailnet,
     ssh_key: ssh_key_card::SshKeyCard,
     search: String,
@@ -157,6 +161,7 @@ impl Orb {
         let current = match self.page {
             Page::Home => SavedPage::Home,
             Page::Server => SavedPage::Server(self.servers.saved_screen()),
+            Page::Desktops => SavedPage::Desktops,
             Page::Settings => SavedPage::Settings,
         };
         if current != self.last_page {
@@ -218,11 +223,79 @@ impl Orb {
         })
     }
 
+    fn desktop_viewer(&mut self, ui: &mut Ui, safe: Rect) {
+        let Some(viewer) = &mut self.desktops.viewer else {
+            return;
+        };
+        let back_key = ui.input_mut(|input| input.consume_key(Modifiers::NONE, Key::BrowserBack));
+        if back_key {
+            if viewer.fullscreen {
+                viewer.fullscreen = false;
+            } else {
+                self.desktops.viewer = None;
+            }
+            return;
+        }
+        if viewer.fullscreen {
+            viewer.show(ui, safe);
+            return;
+        }
+        let header = Rect::from_min_size(safe.min, vec2(safe.width(), 62.0));
+        ui.painter()
+            .rect_filled(header, 0.0, Color32::from_rgb(22, 22, 27));
+        let back = Rect::from_center_size(
+            pos2(header.left() + 34.0, header.center().y),
+            vec2(44.0, 44.0),
+        );
+        if navigation_button(ui, back, NavigationIcon::Back, "Back to desktops", false) {
+            self.desktops.viewer = None;
+            return;
+        }
+        ui.painter().text(
+            header.center() - vec2(0.0, 9.0),
+            Align2::CENTER_CENTER,
+            &viewer.name,
+            egui::FontId::proportional(18.0),
+            ui.visuals().strong_text_color(),
+        );
+        ui.painter().text(
+            header.center() + vec2(0.0, 13.0),
+            Align2::CENTER_CENTER,
+            &viewer.host,
+            egui::FontId::proportional(12.0),
+            ui.visuals().weak_text_color(),
+        );
+        let status_y = header.bottom() + 13.0;
+        let ready = viewer.connected();
+        let status = ui.painter().text(
+            pos2(header.center().x + 6.0, status_y),
+            Align2::CENTER_CENTER,
+            if ready { "Connected" } else { "Desktop stream" },
+            egui::FontId::proportional(12.0),
+            ui.visuals().weak_text_color(),
+        );
+        if ready {
+            ui.painter().circle_filled(
+                status.left_center() - vec2(9.0, 0.0),
+                3.0,
+                Color32::from_rgb(121, 205, 152),
+            );
+        }
+        viewer.show(
+            ui,
+            Rect::from_min_max(pos2(safe.left(), header.bottom() + 26.0), safe.max),
+        );
+    }
+
     fn secondary_page(&mut self, ui: &mut Ui, screen: Rect, safe: Rect, drawer_visible: bool) {
-        let title = if self.page == Page::Server {
-            self.servers.title()
-        } else {
-            "Settings"
+        if self.page == Page::Desktops && self.desktops.viewer.is_some() {
+            self.desktop_viewer(ui, safe);
+            return;
+        }
+        let title = match self.page {
+            Page::Server => self.servers.title(),
+            Page::Desktops => "Desktops",
+            _ => "Settings",
         };
         let header = Rect::from_min_max(
             pos2(screen.left(), safe.top()),
@@ -290,6 +363,12 @@ impl Orb {
                         if self.page == Page::Server {
                             if self.servers.show(ui, self.tailnet.state()) {
                                 self.page = Page::Settings;
+                            }
+                            return;
+                        }
+                        if self.page == Page::Desktops {
+                            if self.desktops.show(ui, self.servers.connected_hosts()) {
+                                self.page = Page::Server;
                             }
                             return;
                         }
@@ -388,9 +467,11 @@ impl Orb {
         let home_row =
             Rect::from_min_size(row.left_bottom() + vec2(0.0, 8.0), vec2(row.width(), 44.0));
         let server_row = Rect::from_min_size(home_row.left_bottom(), home_row.size());
+        let desktop_row = Rect::from_min_size(server_row.left_bottom(), home_row.size());
         for (item, label, page) in [
             (home_row, "Home", Page::Home),
             (server_row, "Server", Page::Server),
+            (desktop_row, "Desktops", Page::Desktops),
         ] {
             if ui
                 .scope_builder(UiBuilder::new().max_rect(item), |ui| {
@@ -404,7 +485,7 @@ impl Orb {
             }
         }
         let footer = Rect::from_min_max(
-            pos2(row.left(), server_row.bottom() + 8.0),
+            pos2(row.left(), desktop_row.bottom() + 8.0),
             pos2(row.right(), safe.bottom() - 16.0),
         );
         if footer.height() < 92.0 {
@@ -500,6 +581,8 @@ fn sidebar_item(ui: &mut Ui, label: &str, selected: bool) -> bool {
             ui.painter()
                 .circle_filled(tray.right_center() - vec2(4.0, 0.0), 1.1, tint);
         }
+    } else if label == "Desktops" {
+        desktops::paint_monitor(ui, center, tint);
     } else if label == "Home" {
         ui.painter().add(egui::Shape::closed_line(
             vec![
@@ -717,12 +800,14 @@ fn android_main(activity: AndroidApp) {
                     servers.restore_screen(screen);
                     Page::Server
                 }
+                SavedPage::Desktops => Page::Desktops,
                 SavedPage::Settings => Page::Settings,
             };
             Ok(Box::new(Orb {
                 tailnet: tailnet::Tailnet::new(&activity),
                 ssh_key: ssh_key_card::SshKeyCard::new(&activity),
                 servers,
+                desktops: desktops::Desktops::default(),
                 activity,
                 update: Update::Idle,
                 sidebar_open: false,

@@ -100,7 +100,10 @@ public final class OrbActivity extends NativeActivity {
             return 0;
         }
         int top = insets.getStableInsetTop();
-        int bottom = insets.getStableInsetBottom();
+        int ime = Build.VERSION.SDK_INT >= Build.VERSION_CODES.R
+                ? insets.getInsets(WindowInsets.Type.ime()).bottom
+                : insets.getSystemWindowInsetBottom();
+        int bottom = Math.max(insets.getStableInsetBottom(), ime);
         return ((long) top << 32) | (bottom & 0xffffffffL);
     }
 

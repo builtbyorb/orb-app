@@ -12,6 +12,7 @@ import (
 	"sync"
 	"unsafe"
 
+	"golang.org/x/crypto/ssh"
 	"tailscale.com/ipn/ipnstate"
 )
 
@@ -79,6 +80,9 @@ func OrbPeers(buf *C.char, size C.int) C.int {
 }
 
 type sshJob struct {
+	ctx          context.Context
+	client       *ssh.Client
+	desktops     desktopListStatus
 	cancel       context.CancelFunc
 	trust        chan string
 	state        sshUpdate
@@ -121,6 +125,7 @@ func OrbSSHStart(id, user, identity, pinned *C.char, port C.int, password *C.cha
 	}
 	ctx, cancel := context.WithCancel(parent)
 	job := &sshJob{
+		ctx:    ctx,
 		cancel: cancel, trust: make(chan string, 1),
 		desktop: make(chan string, 1),
 		state:   sshUpdate{State: "working", Message: "Connecting through Tailscale…"},
@@ -130,6 +135,13 @@ func OrbSSHStart(id, user, identity, pinned *C.char, port C.int, password *C.cha
 		address: net.JoinHostPort(ip, strconv.Itoa(int(port))), user: username,
 		identity: C.GoString(identity), pinned: C.GoString(pinned),
 		password: C.GoBytes(unsafe.Pointer(password), length), install: install != 0,
+	}
+	req.clientReady = func(client *ssh.Client) {
+		sshMu.Lock()
+		defer sshMu.Unlock()
+		if sshJobs[peerID] == job {
+			job.client = client
+		}
 	}
 	req.desktop = job.desktop
 	req.reportDesktop = func(result desktopUpdate) {
