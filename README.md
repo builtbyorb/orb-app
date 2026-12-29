@@ -6,7 +6,7 @@ An Android app built with Rust and egui. The home screen shows “Hello world”
 
 ## Build
 
-Install the Rust `aarch64-linux-android` target, JDK, Android SDK 35, Build Tools 35.0.0, and NDK 28.2.13676358. The build script runs on Linux and uses `zip`.
+Install Go 1.27.4 or newer for the embedded Tailscale library. Install the Rust `aarch64-linux-android` target, JDK, Android SDK 35, Build Tools 35.0.0, and NDK 28.2.13676358. The build script runs on Linux and uses `zip`.
 
 Set `ORB_KEYSTORE` to the absolute path of a PKCS12 Android signing keystore with an `orb` key. Set `ORB_KEY_PASSWORD_FILE` to the absolute path of its password file. Run `android/build.sh`.
 

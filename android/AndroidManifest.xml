@@ -1,7 +1,8 @@
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
-    package="io.github.builtbyorb.orb" android:versionCode="3" android:versionName="0.1.2">
+    package="io.github.builtbyorb.orb" android:versionCode="4" android:versionName="0.1.3">
     <uses-sdk android:minSdkVersion="28" android:targetSdkVersion="35"/>
     <uses-permission android:name="android.permission.INTERNET"/>
+    <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE"/>
     <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES"/>
     <application android:label="Orb" android:allowBackup="false"
         android:theme="@android:style/Theme.Material.NoActionBar">

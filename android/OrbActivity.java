@@ -6,8 +6,13 @@ import android.content.BroadcastReceiver;
 import android.content.Context;
 import android.content.Intent;
 import android.content.pm.PackageInstaller;
+import android.net.ConnectivityManager;
+import android.net.LinkAddress;
+import android.net.LinkProperties;
+import android.net.Network;
 import android.net.Uri;
 import android.os.Build;
+import android.os.Bundle;
 import android.provider.Settings;
 
 import java.io.IOException;
@@ -24,6 +29,66 @@ public final class OrbActivity extends NativeActivity {
     private static volatile Intent confirmation;
     private Runnable afterPermission;
     private boolean resumed;
+
+    private static native void defaultLink(String info);
+    private static ConnectivityManager.NetworkCallback tailnetNetwork;
+
+    @Override
+    protected void onCreate(Bundle savedState) {
+        super.onCreate(savedState);
+        if (tailnetNetwork != null) {
+            return;
+        }
+        System.loadLibrary("orbts");
+        ConnectivityManager manager = getApplicationContext().getSystemService(ConnectivityManager.class);
+        tailnetNetwork = new ConnectivityManager.NetworkCallback() {
+            private Network current;
+
+            @Override
+            public void onAvailable(Network network) {
+                current = network;
+            }
+
+            @Override
+            public void onLinkPropertiesChanged(Network network, LinkProperties properties) {
+                if (!network.equals(current)) {
+                    return;
+                }
+                String name = properties.getInterfaceName();
+                if (name == null) {
+                    defaultLink("");
+                    return;
+                }
+                StringBuilder link = new StringBuilder(name);
+                for (LinkAddress address : properties.getLinkAddresses()) {
+                    link.append(' ').append(address);
+                }
+                defaultLink(link.toString());
+            }
+
+            @Override
+            public void onLost(Network network) {
+                if (network.equals(current)) {
+                    current = null;
+                    defaultLink("");
+                }
+            }
+        };
+        manager.registerDefaultNetworkCallback(tailnetNetwork);
+    }
+
+    public boolean openTailnetLogin(String url) {
+        Uri uri = Uri.parse(url);
+        if (!"https".equals(uri.getScheme()) || !"login.tailscale.com".equals(uri.getAuthority())) {
+            return false;
+        }
+        try {
+            startActivity(new Intent(Intent.ACTION_VIEW, uri));
+            return true;
+        } catch (RuntimeException error) {
+            return false;
+        }
+    }
 
     public void startUpdate(String downloadUrl, String sha256, long size) {
         if (status.startsWith("busy:")) {

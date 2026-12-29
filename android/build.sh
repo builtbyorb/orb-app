@@ -12,17 +12,26 @@ out="$PWD/target/apk"
 : "${ORB_KEY_PASSWORD_FILE:?Set ORB_KEY_PASSWORD_FILE to the signing password file}"
 export CC_aarch64_linux_android="$toolchain/aarch64-linux-android28-clang"
 export CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="$CC_aarch64_linux_android"
-export CARGO_TARGET_AARCH64_LINUX_ANDROID_RUSTFLAGS="-C link-arg=-Wl,-z,max-page-size=16384"
+libs="$out/lib/arm64-v8a"
+mkdir -p "$libs"
+export CARGO_TARGET_AARCH64_LINUX_ANDROID_RUSTFLAGS="-Lnative=$libs -C link-arg=-Wl,-z,max-page-size=16384"
+(
+    cd android/tailnet
+    GOOS=android GOARCH=arm64 CGO_ENABLED=1 CC="$CC_aarch64_linux_android" \
+        go build -mod=readonly -tags ts_omit_logtail -trimpath -buildmode=c-shared \
+        -ldflags='-s -w -extldflags=-Wl,-z,max-page-size=16384,-soname,liborbts.so' \
+        -o "$libs/liborbts.so" .
+)
 
 cargo build --locked --release --lib --target aarch64-linux-android --target-dir target
 mkdir -p "$out/classes" "$out/lib/arm64-v8a"
 cp target/aarch64-linux-android/release/liborb_app.so "$out/lib/arm64-v8a/"
 
-"$tools/aapt" package -f -M android/AndroidManifest.xml -I "$platform" -F "$out/base.apk"
+"$tools/aapt" package -f -M android/AndroidManifest.xml -A android/assets -I "$platform" -F "$out/base.apk"
 javac --release 8 -cp "$platform" -d "$out/classes" android/OrbActivity.java
 "$tools/d8" --lib "$platform" --min-api 28 --output "$out"     "$out"/classes/io/github/builtbyorb/orb/OrbActivity*.class
 cd "$out"
-zip -q -0 base.apk classes.dex lib/arm64-v8a/liborb_app.so
+zip -q -0 base.apk classes.dex lib/arm64-v8a/liborb_app.so lib/arm64-v8a/liborbts.so
 "$tools/zipalign" -f -P 16 4 base.apk aligned.apk
 "$tools/apksigner" sign --ks "$ORB_KEYSTORE" --ks-key-alias orb     --ks-pass "file:$ORB_KEY_PASSWORD_FILE" --out Orb-android-arm64.apk aligned.apk
 "$tools/apksigner" verify Orb-android-arm64.apk

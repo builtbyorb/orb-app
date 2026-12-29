@@ -1,5 +1,7 @@
 #![cfg(target_os = "android")]
 
+mod tailnet;
+
 use eframe::egui::{
     self, Align, Align2, Button, Color32, Frame, Id, Key, Layout, Modifiers, Pos2, Rect, Sense,
     Stroke, StrokeKind, TextEdit, Ui, UiBuilder, pos2, vec2,
@@ -104,6 +106,8 @@ struct Orb {
     activity: AndroidApp,
     update: Update,
     sidebar_open: bool,
+    settings_open: bool,
+    tailnet: tailnet::Tailnet,
     search: String,
 }
 
@@ -142,6 +146,64 @@ impl Orb {
             let status = env.cast_local::<JString>(value)?;
             status.try_to_string(env)
         })
+    }
+
+    fn settings(&mut self, ui: &mut Ui, screen: Rect, safe: Rect) {
+        let header = Rect::from_min_max(
+            pos2(screen.left(), safe.top()),
+            pos2(screen.right(), safe.top() + 54.0),
+        );
+        ui.painter()
+            .rect_filled(header, 0.0, Color32::from_rgb(22, 22, 27));
+        ui.painter().hline(
+            header.x_range(),
+            header.bottom(),
+            Stroke::new(1.0, Color32::from_gray(43)),
+        );
+        ui.painter().text(
+            header.center(),
+            Align2::CENTER_CENTER,
+            "Settings",
+            egui::FontId::proportional(18.0),
+            ui.visuals().strong_text_color(),
+        );
+        let back = Rect::from_center_size(
+            pos2(header.left() + 34.0, header.center().y),
+            vec2(44.0, 44.0),
+        );
+        let response = ui.interact(back, ui.scope_id().with("back-to-sidebar"), Sense::click());
+        response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, "Back"));
+        ui.painter().circle_filled(
+            back.center(),
+            18.0,
+            Color32::from_gray(if response.hovered() { 44 } else { 32 }),
+        );
+        paint_chevron(ui, back.center(), false);
+        if response.clicked()
+            || ui.input_mut(|input| {
+                input.consume_key(Modifiers::NONE, Key::Escape)
+                    || input.consume_key(Modifiers::NONE, Key::BrowserBack)
+            })
+        {
+            self.settings_open = false;
+            self.sidebar_open = true;
+            return;
+        }
+
+        let body = Rect::from_min_max(
+            pos2(safe.left() + 16.0, header.bottom() + 16.0),
+            pos2(safe.right() - 16.0, safe.bottom() - 16.0),
+        );
+        ui.scope_builder(
+            UiBuilder::new()
+                .max_rect(body)
+                .layout(Layout::top_down(Align::Min)),
+            |ui| {
+                egui::ScrollArea::vertical()
+                    .auto_shrink([false, true])
+                    .show(ui, |ui| self.tailnet.show(ui));
+            },
+        );
     }
 
     fn sidebar(&mut self, ui: &mut Ui, screen: Rect, safe: Rect, progress: f32) {
@@ -227,11 +289,11 @@ impl Orb {
             UiBuilder::new()
                 .max_rect(footer)
                 .layout(Layout::bottom_up(Align::Min)),
-            |ui| self.update_footer(ui),
+            |ui| self.sidebar_footer(ui),
         );
     }
 
-    fn update_footer(&mut self, ui: &mut Ui) {
+    fn sidebar_footer(&mut self, ui: &mut Ui) {
         let (label, enabled) = match &self.update {
             Update::Checking(_) => ("Checking…", false),
             Update::Installing(_) => ("Updating…", false),
@@ -269,7 +331,41 @@ impl Orb {
         ui.weak(format!("v{VERSION}"));
         ui.add_space(4.0);
         ui.separator();
+        if ui.available_height() >= 44.0 {
+            if settings_row(ui) {
+                self.sidebar_open = false;
+                self.settings_open = true;
+            }
+        }
     }
+}
+
+fn settings_row(ui: &mut Ui) -> bool {
+    let (row, response) = ui.allocate_exact_size(vec2(ui.available_width(), 44.0), Sense::click());
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, "Settings"));
+    if response.hovered() || response.has_focus() {
+        ui.painter().rect_filled(row, 8.0, Color32::from_gray(35));
+    }
+    let center = row.left_center() + vec2(14.0, 0.0);
+    let stroke = Stroke::new(1.5, ui.visuals().text_color());
+    let mut outline = Vec::with_capacity(32);
+    for tooth in 0..8 {
+        for (offset, radius) in [(-0.30, 7.0), (-0.18, 9.0), (0.18, 9.0), (0.30, 7.0)] {
+            let angle = tooth as f32 * std::f32::consts::FRAC_PI_4 + offset;
+            outline.push(center + vec2(angle.cos(), angle.sin()) * radius);
+        }
+    }
+    ui.painter().add(egui::Shape::closed_line(outline, stroke));
+    ui.painter().circle_stroke(center, 3.0, stroke);
+    let label = Rect::from_min_max(row.min + vec2(36.0, 0.0), row.max);
+    ui.painter().text(
+        label.left_center(),
+        Align2::LEFT_CENTER,
+        "Settings",
+        egui::FontId::proportional(15.0),
+        ui.visuals().text_color(),
+    );
+    response.clicked()
 }
 
 impl eframe::App for Orb {
@@ -303,6 +399,9 @@ impl eframe::App for Orb {
             };
         }
 
+        self.tailnet
+            .poll(ui.ctx(), &self.activity, self.settings_open);
+
         egui::CentralPanel::default()
             .frame(Frame::central_panel(ui.style()).inner_margin(0))
             .show(ui, |ui| {
@@ -319,6 +418,10 @@ impl eframe::App for Orb {
                     pos2(screen.left(), screen.top() + top),
                     pos2(screen.right(), screen.bottom() - bottom),
                 );
+                if self.settings_open {
+                    self.settings(ui, screen, safe);
+                    return;
+                }
                 ui.painter().text(
                     screen.center(),
                     Align2::CENTER_CENTER,
@@ -355,15 +458,18 @@ fn chevron(ui: &mut Ui, rect: Rect, points_right: bool, label: &str) -> bool {
         Stroke::new(1.0, Color32::from_gray(58)),
         StrokeKind::Inside,
     );
+    paint_chevron(ui, rect.center(), points_right);
+    response.clicked()
+}
+
+fn paint_chevron(ui: &Ui, center: Pos2, points_right: bool) {
     let direction = if points_right { 1.0 } else { -1.0 };
-    let center: Pos2 = rect.center();
     let tip = center + vec2(3.0 * direction, 0.0);
     let stroke = Stroke::new(1.8, Color32::from_gray(204));
     ui.painter()
         .line_segment([center + vec2(-3.0 * direction, -6.0), tip], stroke);
     ui.painter()
         .line_segment([tip, center + vec2(-3.0 * direction, 6.0)], stroke);
-    response.clicked()
 }
 
 #[unsafe(no_mangle)]
@@ -378,9 +484,11 @@ fn android_main(activity: AndroidApp) {
         Box::new(move |context| {
             context.egui_ctx.set_theme(egui::ThemePreference::Dark);
             Ok(Box::new(Orb {
+                tailnet: tailnet::Tailnet::new(&activity),
                 activity,
                 update: Update::Idle,
                 sidebar_open: false,
+                settings_open: false,
                 search: String::new(),
             }))
         }),
