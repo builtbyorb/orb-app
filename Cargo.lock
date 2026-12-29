@@ -418,6 +418,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "data-url"
+version = "0.3.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "be1e0bca6c3637f992fc1cc7cbc52a78c1ef6db076dbf1059c4323d6a2048376"
+
+[[package]]
 name = "der"
 version = "0.7.10"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -633,6 +639,7 @@ version = "0.27.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0ebcc8f62bfd64ffe5c922d87bd6519b735be9653972d4da07e3078b1144518c"
 dependencies = [
+ "data-url",
  "egui",
  "egui_extras",
  "pulldown-cmark",
@@ -647,6 +654,7 @@ dependencies = [
  "ahash",
  "egui",
  "enum-map",
+ "image",
  "itertools",
  "log",
  "profiling",
@@ -994,6 +1002,7 @@ dependencies = [
  "hashbrown",
  "log",
  "peniko",
+ "png",
  "skrifa",
  "smallvec",
  "vello_common",
@@ -1887,11 +1896,13 @@ checksum = "9f7c3e4beb33f85d45ae3e3a1792185706c8e16d043238c593331cc7cd313b50"
 
 [[package]]
 name = "orb-app"
-version = "0.1.16"
+version = "0.1.17"
 dependencies = [
  "base64",
  "eframe",
  "egui_commonmark",
+ "egui_extras",
+ "epaint",
  "image",
  "jni",
  "pulldown-cmark",
@@ -2996,6 +3007,7 @@ dependencies = [
  "guillotiere",
  "log",
  "peniko",
+ "png",
  "smallvec",
  "thiserror 2.0.27",
 ]
@@ -3011,6 +3023,7 @@ dependencies = [
  "fearless_simd_macros",
  "glifo",
  "hashbrown",
+ "png",
  "vello_common",
 ]
 

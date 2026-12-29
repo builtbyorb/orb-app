@@ -8,6 +8,7 @@ import android.content.ClipboardManager;
 import android.content.Context;
 import android.content.Intent;
 import android.content.pm.PackageInstaller;
+import android.graphics.Rect;
 import android.net.ConnectivityManager;
 import android.net.LinkAddress;
 import android.net.LinkProperties;
@@ -32,6 +33,7 @@ public final class OrbActivity extends NativeActivity {
     private static volatile Intent confirmation;
     private Runnable afterPermission;
     private boolean resumed;
+    private volatile int visibleWindowBottom;
 
     private static native void defaultLink(String info);
     private static ConnectivityManager.NetworkCallback tailnetNetwork;
@@ -39,6 +41,11 @@ public final class OrbActivity extends NativeActivity {
     @Override
     protected void onCreate(Bundle savedState) {
         super.onCreate(savedState);
+        Rect visibleFrame = new Rect();
+        getWindow().getDecorView().getViewTreeObserver().addOnGlobalLayoutListener(() -> {
+            getWindow().getDecorView().getWindowVisibleDisplayFrame(visibleFrame);
+            visibleWindowBottom = visibleFrame.bottom;
+        });
         if (tailnetNetwork != null) {
             return;
         }
@@ -100,11 +107,12 @@ public final class OrbActivity extends NativeActivity {
             return 0;
         }
         int top = insets.getStableInsetTop();
-        int ime = Build.VERSION.SDK_INT >= Build.VERSION_CODES.R
-                ? insets.getInsets(WindowInsets.Type.ime()).bottom
-                : insets.getSystemWindowInsetBottom();
-        int bottom = Math.max(insets.getStableInsetBottom(), ime);
+        int bottom = insets.getStableInsetBottom();
         return ((long) top << 32) | (bottom & 0xffffffffL);
+    }
+
+    public int visibleWindowBottom() {
+        return visibleWindowBottom;
     }
 
     public boolean copySshPublicKey(String key) {

@@ -1,6 +1,6 @@
 [package]
 name = "orb-app"
-version = "0.1.16"
+version = "0.1.17"
 edition = "2024"
 license = "MIT"
 repository = "https://github.com/builtbyorb/orb-app"
@@ -12,7 +12,9 @@ crate-type = ["cdylib"]
 [dependencies]
 base64 = "0.22"
 eframe = { version = "0.38.1", default-features = false, features = ["default_fonts", "android-native-activity", "glow"] }
-egui_commonmark = { version = "0.27", default-features = false, features = ["pulldown_cmark"] }
+egui_commonmark = { version = "0.27", default-features = false, features = ["pulldown_cmark", "embedded_image"] }
+epaint = { version = "0.38.1", default-features = false, features = ["color_fonts"] }
+egui_extras = { version = "0.38.1", default-features = false, features = ["image"] }
 image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp", "gif"] }
 jni = "0.22.5"
 pulldown-cmark = { version = "0.13", default-features = false }

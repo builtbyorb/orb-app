@@ -34,6 +34,30 @@ const SIDEBAR_ACCENT: Color32 = Color32::from_rgb(255, 193, 142);
 const SIDEBAR_TEXT: Color32 = Color32::from_rgb(231, 228, 232);
 const SIDEBAR_MUTED: Color32 = Color32::from_rgb(160, 156, 167);
 
+fn install_android_fonts(ctx: &egui::Context) {
+    use egui::epaint::text::{FontInsert, FontPriority, InsertFontFamily};
+    for name in [
+        "NotoColorEmoji.ttf",
+        "NotoColorEmojiFlags.ttf",
+        "NotoSansSymbols-Regular-Subsetted.ttf",
+        "NotoSansSymbols-Regular-Subsetted2.ttf",
+    ] {
+        if let Ok(bytes) = fs::read(Path::new("/system/fonts").join(name)) {
+            ctx.add_font(FontInsert::new(
+                name,
+                egui::FontData::from_owned(bytes),
+                [egui::FontFamily::Proportional, egui::FontFamily::Monospace]
+                    .into_iter()
+                    .map(|family| InsertFontFamily {
+                        family,
+                        priority: FontPriority::Lowest,
+                    })
+                    .collect(),
+            ));
+        }
+    }
+}
+
 #[derive(Deserialize)]
 struct Release {
     tag_name: String,
@@ -241,6 +265,23 @@ impl Orb {
                 .call_method(activity, jni_str!("systemBarInsets"), jni_sig!("()J"), &[])?
                 .j()?;
             Ok(((insets >> 32) as u32 as f32, insets as u32 as f32))
+        })
+    }
+
+    fn visible_window_bottom(&self) -> jni::errors::Result<f32> {
+        let vm = unsafe { jni::JavaVM::from_raw(self.activity.vm_as_ptr().cast()) };
+        let raw = self.activity.activity_as_ptr() as jni::sys::jobject;
+        vm.attach_current_thread(|env| {
+            let activity = unsafe { env.as_cast_raw::<JObject>(&raw)? };
+            let bottom = env
+                .call_method(
+                    activity,
+                    jni_str!("visibleWindowBottom"),
+                    jni_sig!("()I"),
+                    &[],
+                )?
+                .i()?;
+            Ok(bottom as f32)
         })
     }
 
@@ -699,7 +740,7 @@ impl eframe::App for Orb {
         );
         self.servers.tick(ui.ctx(), self.tailnet.connected());
         self.projects
-            .poll(ui.ctx(), &self.servers.connected_hosts());
+            .poll(ui.ctx(), &self.servers, *self.tailnet.state());
 
         egui::CentralPanel::default()
             .frame(Frame::central_panel(ui.style()).inner_margin(0))
@@ -714,7 +755,15 @@ impl eframe::App for Orb {
                 } else {
                     0.0
                 };
-                let bottom = content_bottom.max(bar_bottom / scale).max(24.0);
+                let keyboard_bottom = self
+                    .visible_window_bottom()
+                    .ok()
+                    .filter(|bottom| *bottom > 0.0)
+                    .map_or(0.0, |visible| screen.height() - visible / scale);
+                let bottom = content_bottom
+                    .max(keyboard_bottom)
+                    .max(bar_bottom / scale)
+                    .max(24.0);
                 let safe = Rect::from_min_max(
                     pos2(screen.left(), screen.top() + top),
                     pos2(screen.right(), screen.bottom() - bottom),
@@ -838,6 +887,7 @@ fn android_main(activity: AndroidApp) {
         options,
         Box::new(move |context| {
             context.egui_ctx.set_theme(egui::ThemePreference::Dark);
+            install_android_fonts(&context.egui_ctx);
             let page_path = activity
                 .internal_data_path()
                 .map(|root| root.join("last-page.json"));

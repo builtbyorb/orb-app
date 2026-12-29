@@ -118,6 +118,10 @@ struct Message {
     title: String,
     status: String,
     files: Option<Vec<Media>>,
+    #[serde(skip)]
+    measured_height: Option<f32>,
+    #[serde(skip)]
+    formatted: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -138,6 +142,33 @@ struct Model {
     preferred: bool,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ProjectLink {
+    StartingNetwork,
+    NetworkUnavailable,
+    ConnectingSsh,
+    SshUnavailable,
+    Connected,
+}
+
+impl ProjectLink {
+    fn from_host(
+        servers: &crate::servers::Servers,
+        network: crate::tailnet::State,
+        host: &str,
+    ) -> Self {
+        use crate::tailnet::State;
+        match (network, servers.project_connection(host)) {
+            (_, Some("connected")) => Self::Connected,
+            (State::Connecting | State::Reconnecting, _) => Self::StartingNetwork,
+            (State::Connected, Some("working")) => Self::ConnectingSsh,
+            (State::Connected, None) if servers.remembers_host(host) => Self::ConnectingSsh,
+            (State::Connected, _) => Self::SshUnavailable,
+            _ => Self::NetworkUnavailable,
+        }
+    }
+}
+
 struct Chat {
     selected: Selection,
     stream: Option<Stream>,
@@ -148,6 +179,10 @@ struct Chat {
     messages: Vec<Message>,
     positions: HashMap<String, usize>,
     replay_started: bool,
+    layout_width: f32,
+    link: ProjectLink,
+    last_join_frame: Option<Instant>,
+    connection_error: Option<String>,
     running: bool,
     turn: Option<String>,
     queue: Vec<Message>,
@@ -161,6 +196,8 @@ struct Chat {
     attempt: Option<(String, bool, String)>,
     permission: &'static str,
     confirm_full: bool,
+    choosing_model: bool,
+    keep_draft_focus: bool,
     viewer_wait: Option<(String, Instant)>,
     inventory_requested: bool,
     image: Option<(String, egui::TextureHandle)>,
@@ -180,6 +217,10 @@ impl Chat {
             messages: Vec::new(),
             positions: HashMap::new(),
             replay_started: false,
+            layout_width: 0.0,
+            link: ProjectLink::StartingNetwork,
+            last_join_frame: None,
+            connection_error: None,
             running: false,
             turn: None,
             queue: Vec::new(),
@@ -193,6 +234,8 @@ impl Chat {
             attempt: None,
             permission: "read",
             confirm_full: false,
+            choosing_model: false,
+            keep_draft_focus: false,
             viewer_wait: None,
             inventory_requested: false,
             image: None,
@@ -277,6 +320,7 @@ impl Chat {
         self.running = false;
         self.turn = None;
         self.joined = false;
+        self.last_join_frame = None;
         self.replay_started = false;
         self.inventory_requested = false;
         self.image_request = None;
@@ -291,25 +335,48 @@ impl Chat {
         }
     }
 
-    fn poll(&mut self, draft: &mut Draft, online: bool) {
-        if !online {
+    fn poll(&mut self, draft: &mut Draft, link: ProjectLink) {
+        self.link = link;
+        if link != ProjectLink::Connected {
             self.disconnect();
             return;
         }
         if self.stream.is_none() && Instant::now() >= self.retry_at {
             self.stream = self.open("chat");
+            self.last_join_frame = self.stream.as_ref().map(|_| Instant::now());
             self.retry_at = Instant::now() + Duration::from_secs(3);
         }
-        for _ in 0..24 {
+        for _ in 0..32 {
             match self.stream.as_mut().map(Stream::read) {
-                Some(Ok(Some(event))) => self.event(draft, event),
+                Some(Ok(Some(event))) => {
+                    if !self.joined {
+                        self.last_join_frame = Some(Instant::now());
+                    }
+                    if !self.joined && event["error"].is_string() {
+                        self.connection_error = event["error"].as_str().map(str::to_owned);
+                        self.disconnect();
+                        self.retry_at = Instant::now() + Duration::from_secs(3);
+                        break;
+                    }
+                    self.event(draft, event);
+                }
                 Some(Err(())) => {
+                    self.connection_error = Some("The Codex connection closed.".into());
                     self.disconnect();
                     self.retry_at = Instant::now() + Duration::from_secs(3);
                     break;
                 }
                 _ => break,
             }
+        }
+        if !self.joined
+            && self
+                .last_join_frame
+                .is_some_and(|at| at.elapsed() > Duration::from_secs(25))
+        {
+            self.connection_error = Some("Codex took too long to respond.".into());
+            self.disconnect();
+            self.retry_at = Instant::now() + Duration::from_secs(3);
         }
         if let Some(stream) = &mut self.models_stream {
             match stream.read() {
@@ -410,6 +477,7 @@ impl Chat {
                 }
                 if seq == Some(1) && error.is_none() {
                     self.joined = true;
+                    self.connection_error = None;
                     self.error = None;
                     if self.models.is_empty() {
                         self.refresh_models();
@@ -527,12 +595,17 @@ impl Projects {
         self.save();
     }
 
-    pub fn poll(&mut self, ctx: &egui::Context, hosts: &[(String, String)]) {
+    pub fn poll(
+        &mut self,
+        ctx: &egui::Context,
+        servers: &crate::servers::Servers,
+        network: crate::tailnet::State,
+    ) {
         if let Some(chat) = &mut self.chat {
-            let online = hosts.iter().any(|(id, _)| id == &chat.selected.host);
+            let link = ProjectLink::from_host(servers, network, &chat.selected.host);
             let draft = self.saved.drafts.entry(chat.selected.key()).or_default();
             let before = draft.text.clone();
-            chat.poll(draft, online);
+            chat.poll(draft, link);
             if let Some(result) = chat
                 .image_work
                 .as_ref()
@@ -608,7 +681,7 @@ impl Projects {
                 UiBuilder::new()
                     .max_rect(body)
                     .layout(Layout::top_down(Align::Min)),
-                |ui| chat_view(ui, chat, draft, online, self.save_error),
+                |ui| chat_view(ui, chat, draft, self.save_error),
             );
             if *draft != before {
                 self.save();
@@ -859,17 +932,9 @@ fn desktop_selector(
     }
 }
 
-fn chat_view(ui: &mut Ui, chat: &mut Chat, draft: &mut Draft, online: bool, save_error: bool) {
+fn chat_view(ui: &mut Ui, chat: &mut Chat, draft: &mut Draft, save_error: bool) {
     let bounds = ui.max_rect();
-    let status = if !online {
-        "Offline"
-    } else if !chat.joined {
-        "Connecting…"
-    } else if chat.running {
-        "Working"
-    } else {
-        "Ready"
-    };
+    let (status, detail, busy) = chat_status(chat);
     let bar = Rect::from_min_size(
         bounds.min + vec2(12.0, 0.0),
         vec2(bounds.width() - 24.0, 28.0),
@@ -901,11 +966,20 @@ fn chat_view(ui: &mut Ui, chat: &mut Chat, draft: &mut Draft, online: bool, save
             ui.add(egui::Label::new(RichText::new(&chat.selected.label).weak()).truncate());
         });
     });
-    let editor_height = if bounds.height() < 250.0 { 29.0 } else { 43.0 };
-    let toolbar_height = 29.0;
+    let editor_height = if bounds.height() < 250.0 { 27.0 } else { 39.0 };
+    let toolbar_height = 30.0;
+    let show_turn_actions = chat.running || !chat.queue.is_empty();
     let bottom = bounds.bottom() - 6.0;
-    let composer_height =
-        editor_height + 2.0 * toolbar_height + 16.0 + 3.0 * ui.spacing().item_spacing.y;
+    let gap = ui.spacing().item_spacing.y;
+    let composer_height = editor_height
+        + toolbar_height
+        + 16.0
+        + 2.0 * gap
+        + if show_turn_actions {
+            toolbar_height + gap
+        } else {
+            0.0
+        };
     let composer_top = (bottom - composer_height).max(bar.bottom());
     let history = Rect::from_min_max(
         pos2(bar.left(), bar.bottom()),
@@ -920,37 +994,27 @@ fn chat_view(ui: &mut Ui, chat: &mut Chat, draft: &mut Draft, online: bool, save
             |ui| {
                 ui.set_clip_rect(ui.clip_rect().intersect(history));
                 ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Wrap);
+                ui.style_mut().interaction.selectable_labels = false;
                 ui.set_width(history.width());
+                if (chat.layout_width - history.width()).abs() > 1.0 {
+                    chat.layout_width = history.width();
+                    for row in &mut chat.messages {
+                        row.measured_height = None;
+                    }
+                }
                 egui::ScrollArea::vertical()
                     .id_salt(chat.selected.key())
                     .auto_shrink([false, false])
                     .stick_to_bottom(true)
-                    .show(ui, |ui| {
-                        if chat.messages.is_empty() && chat.joined {
+                    .scroll_source(egui::scroll_area::ScrollSource::ALL)
+                    .show_viewport(ui, |ui, viewport| {
+                        let origin = ui.next_widget_position().y;
+                        if !chat.joined {
+                            connection_card(ui, chat, status, detail, busy);
+                        } else if chat.messages.is_empty() {
                             ui.weak("Ask Codex about this project.");
                         }
-                        for row in &chat.messages {
-                            ui.push_id(&row.id, |ui| {
-                                message_row(ui, row, &mut chat.markdown, &mut chat.clipboard);
-                                for file in row.files.iter().flatten() {
-                                    if file.worker
-                                        && file
-                                            .mime
-                                            .as_deref()
-                                            .is_some_and(|mime| mime.starts_with("image/"))
-                                    {
-                                        if ui
-                                            .add_enabled(chat.joined, Button::new(&file.name))
-                                            .clicked()
-                                        {
-                                            preview = Some((file.id.clone(), file.name.clone()));
-                                        }
-                                    } else {
-                                        ui.weak(&file.name);
-                                    }
-                                }
-                            });
-                        }
+                        render_visible_messages(ui, chat, viewport, origin, &mut preview);
                         if let Some(error) = &chat.error {
                             ui.colored_label(SIDEBAR_ACCENT, error);
                         }
@@ -979,10 +1043,10 @@ fn chat_view(ui: &mut Ui, chat: &mut Chat, draft: &mut Draft, online: bool, save
                                 chat.send(json!({"op":"dequeue","id":id}));
                             }
                         }
-                        if chat.running {
+                        if chat.running || chat.pending.is_some() {
                             ui.horizontal(|ui| {
-                                ui.spinner();
-                                ui.weak("Working…");
+                                ui.add(egui::Spinner::new().size(13.0).color(SIDEBAR_ACCENT));
+                                ui.weak(detail);
                             });
                         }
                     });
@@ -1020,11 +1084,13 @@ fn chat_view(ui: &mut Ui, chat: &mut Chat, draft: &mut Draft, online: bool, save
         |ui| {
             Frame::new()
                 .fill(Color32::from_rgb(27, 27, 31))
-                .corner_radius(12)
+                .corner_radius(16)
                 .stroke(Stroke::new(1.0, Color32::from_gray(48)))
                 .inner_margin(8)
                 .show(ui, |ui| {
                     ui.set_width(ui.available_width());
+                    let draft_id = ui.make_persistent_id(("draft", chat.selected.key()));
+                    let was_editing = ui.memory(|memory| memory.has_focus(draft_id));
                     egui::ScrollArea::vertical()
                         .id_salt("composer-draft")
                         .max_height(editor_height)
@@ -1033,132 +1099,302 @@ fn chat_view(ui: &mut Ui, chat: &mut Chat, draft: &mut Draft, online: bool, save
                         .show(ui, |ui| {
                             ui.add(
                                 egui::TextEdit::multiline(&mut draft.text)
+                                    .id(draft_id)
                                     .hint_text("Ask Codex…")
                                     .frame(Frame::NONE)
                                     .desired_width(ui.available_width())
                                     .desired_rows(1),
                             );
                         });
-                    ui.horizontal(|ui| {
-                        ui.set_min_height(toolbar_height);
-                        composer_models(ui, chat, draft, toolbar_height);
-                    });
-                    ui.horizontal(|ui| {
-                        ui.set_min_height(toolbar_height);
-                        let permissions = ui.add_sized(
-                            [0.0, toolbar_height],
-                            Button::new(permission_label(chat.permission)),
-                        );
-                        egui::Popup::menu(&permissions)
-                            .align(egui::RectAlign::TOP_START)
-                            .align_alternatives(&[])
-                            .show(|ui| composer_permissions(ui, chat));
-
-                        let ready =
-                            chat.joined && !draft.text.trim().is_empty() && chat.pending.is_none();
-                        if chat.running {
-                            if ui
-                                .add_enabled(ready && chat.turn.is_some(), Button::new("Steer"))
-                                .clicked()
-                            {
-                                chat.submit(draft, true);
-                            }
-                            if ui.small_button("Stop").clicked() {
-                                chat.send(json!({"op":"stop"}));
-                            }
-                        } else if !chat.queue.is_empty() && ui.small_button("Resume").clicked() {
-                            chat.send(json!({"op":"resume"}));
-                        }
-                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            if ui
-                                .add_enabled(
-                                    ready,
-                                    Button::new(
-                                        RichText::new(if chat.running { "Queue" } else { "Send" })
-                                            .color(SIDEBAR_ACCENT),
-                                    ),
-                                )
-                                .clicked()
-                            {
-                                chat.submit(draft, false);
+                    let ready =
+                        chat.joined && !draft.text.trim().is_empty() && chat.pending.is_none();
+                    if show_turn_actions {
+                        ui.horizontal(|ui| {
+                            ui.set_min_height(toolbar_height);
+                            if chat.running {
+                                if ui
+                                    .add_enabled(ready && chat.turn.is_some(), Button::new("Steer"))
+                                    .clicked()
+                                {
+                                    chat.submit(draft, true);
+                                }
+                                if ui.small_button("Stop").clicked() {
+                                    chat.send(json!({"op":"stop"}));
+                                }
+                            } else if ui.small_button("Resume queue").clicked() {
+                                chat.send(json!({"op":"resume"}));
                             }
                         });
+                    }
+                    ui.horizontal(|ui| {
+                        ui.set_min_height(toolbar_height);
+                        let room = ui.available_width();
+                        let spacing = ui.spacing().item_spacing.x;
+                        let permission_width = (room * 0.31).min(97.0);
+                        let send_width = if chat.running { 51.0 } else { 44.0 };
+                        let settings_width =
+                            (room - permission_width - send_width - spacing * 2.0).max(1.0);
+                        let permissions = ui
+                            .add_sized(
+                                [permission_width, toolbar_height],
+                                Button::new(permission_label(chat.permission)).truncate(),
+                            )
+                            .on_hover_text("Permissions");
+                        if permissions.clicked() {
+                            chat.confirm_full = false;
+                        }
+                        let permissions_open = composer_popup(
+                            &permissions,
+                            ui,
+                            room.min(255.0),
+                            egui::RectAlign::TOP_START,
+                            bar.top(),
+                            |ui| composer_permissions(ui, chat),
+                        );
+                        let settings_open = composer_models(
+                            ui,
+                            chat,
+                            draft,
+                            settings_width,
+                            toolbar_height,
+                            bar.top(),
+                        );
+                        let menu_open = permissions_open || settings_open;
+                        if menu_open && was_editing {
+                            chat.keep_draft_focus = true;
+                        }
+                        if chat.keep_draft_focus {
+                            ui.memory_mut(|memory| memory.request_focus(draft_id));
+                            chat.keep_draft_focus = menu_open;
+                        }
+                        let send_text = if chat.running { "Queue" } else { "Send" };
+                        if ui
+                            .add_enabled_ui(ready, |ui| {
+                                ui.add_sized(
+                                    [send_width, toolbar_height],
+                                    Button::new(
+                                        RichText::new(send_text)
+                                            .color(Color32::from_rgb(42, 27, 21)),
+                                    )
+                                    .fill(SIDEBAR_ACCENT)
+                                    .corner_radius(12),
+                                )
+                            })
+                            .inner
+                            .clicked()
+                        {
+                            chat.submit(draft, false);
+                        }
                     });
                 });
         },
     );
 }
 
-fn composer_models(ui: &mut Ui, chat: &mut Chat, draft: &mut Draft, height: f32) {
-    let width = ui.available_width();
-    let gap = ui.spacing().item_spacing.x;
-    let model_width = (width - gap) * 0.58;
-    let effort_width = width - model_width - gap;
-    let model_label = nonempty(&draft.model).unwrap_or("Default model");
-    let button = selector_button(ui, model_label, model_width, height).on_hover_text("Model");
-    egui::Popup::menu(&button)
-        .align(egui::RectAlign::TOP_START)
-        .align_alternatives(&[])
-        .width(width)
-        .show(|ui| {
-            ui.set_width(width - 16.0);
-            egui::ScrollArea::vertical()
-                .max_height(185.0)
-                .show(ui, |ui| {
+fn chat_status(chat: &Chat) -> (&'static str, &'static str, bool) {
+    match chat.link {
+        ProjectLink::StartingNetwork => ("Connecting", "Reconnecting to Tailscale…", true),
+        ProjectLink::NetworkUnavailable => (
+            "Offline",
+            "Connect to Tailscale in Settings to reach this host.",
+            false,
+        ),
+        ProjectLink::ConnectingSsh => ("Connecting", "Waiting for the saved SSH connection…", true),
+        ProjectLink::SshUnavailable => (
+            "Offline",
+            "Open Server and connect to this host over SSH.",
+            false,
+        ),
+        ProjectLink::Connected if !chat.joined && chat.replay_started => (
+            "Loading chat",
+            "Reading saved messages from the host…",
+            true,
+        ),
+        ProjectLink::Connected
+            if !chat.joined && chat.stream.is_none() && chat.connection_error.is_some() =>
+        {
+            (
+                "Reconnecting",
+                "Orb will retry the Codex connection automatically.",
+                true,
+            )
+        }
+        ProjectLink::Connected if !chat.joined => {
+            ("Connecting", "Opening the Codex session on the host…", true)
+        }
+        ProjectLink::Connected if chat.pending.is_some() => (
+            "Sending",
+            "Waiting for the host to accept this prompt…",
+            true,
+        ),
+        ProjectLink::Connected if chat.running && chat.turn.is_none() => {
+            ("Starting", "Starting the Codex turn…", true)
+        }
+        ProjectLink::Connected if chat.running => ("Working", "Codex is working…", true),
+        ProjectLink::Connected => ("Ready", "", false),
+    }
+}
+
+fn connection_card(ui: &mut Ui, chat: &mut Chat, title: &str, detail: &str, busy: bool) {
+    Frame::new()
+        .fill(Color32::from_rgb(33, 32, 37))
+        .corner_radius(10)
+        .inner_margin(12)
+        .show(ui, |ui| {
+            ui.horizontal(|ui| {
+                if busy {
+                    ui.add(egui::Spinner::new().size(15.0).color(SIDEBAR_ACCENT));
+                }
+                ui.strong(title);
+            });
+            ui.label(detail);
+            if chat.replay_started && !chat.messages.is_empty() {
+                ui.weak(format!("{} messages loaded", chat.messages.len()));
+            }
+            if chat.link == ProjectLink::Connected
+                && let Some(error) = &chat.connection_error
+            {
+                ui.colored_label(SIDEBAR_ACCENT, error);
+                if chat.stream.is_none() && ui.button("Retry now").clicked() {
+                    chat.retry_at = Instant::now();
+                    ui.ctx().request_repaint();
+                }
+            }
+        });
+}
+
+fn render_visible_messages(
+    ui: &mut Ui,
+    chat: &mut Chat,
+    viewport: Rect,
+    origin: f32,
+    preview: &mut Option<(String, String)>,
+) {
+    let overscan = viewport.height().min(240.0);
+    let top = origin + viewport.top() - overscan;
+    let bottom = origin + viewport.bottom() + overscan;
+    let gap = ui.spacing().item_spacing.y;
+    let columns = (ui.available_width() / 7.0).max(12.0);
+    let mut skipped = 0.0;
+    for row in &mut chat.messages {
+        let start = ui.next_widget_position().y + skipped;
+        let height = row.measured_height.unwrap_or_else(|| {
+            if row.role == "tool" {
+                24.0 + gap
+            } else {
+                26.0 + 18.0 * ((row.text.len() as f32 / columns).ceil().max(1.0))
+            }
+        });
+        if start + height < top || start > bottom {
+            skipped += height;
+            continue;
+        }
+        if skipped > 0.0 {
+            ui.add_space(skipped);
+            skipped = 0.0;
+        }
+        let start = ui.next_widget_position().y;
+        ui.push_id(egui::Id::unique(&row.id), |ui| {
+            message_row(ui, row, &mut chat.markdown, &mut chat.clipboard);
+            for file in row.files.iter().flatten() {
+                if file.worker
+                    && file
+                        .mime
+                        .as_deref()
+                        .is_some_and(|mime| mime.starts_with("image/"))
+                {
                     if ui
-                        .selectable_label(draft.model.is_empty(), "Default model")
+                        .add_enabled(chat.joined, Button::new(&file.name).wrap())
                         .clicked()
                     {
-                        draft.model.clear();
-                        draft.effort.clear();
-                        ui.close();
+                        *preview = Some((file.id.clone(), file.name.clone()));
                     }
-                    for model in &chat.models {
-                        if ui
-                            .selectable_label(draft.model == model.id, &model.id)
-                            .clicked()
-                        {
-                            draft.model.clone_from(&model.id);
-                            draft.effort = model.effort.clone().unwrap_or_default();
-                            ui.close();
-                        }
-                    }
-                    if chat.models_stream.is_some() {
-                        ui.spinner();
-                    } else if chat.models.is_empty() || chat.models_error.is_some() {
-                        ui.label(chat.models_error.as_deref().unwrap_or(if chat.joined {
-                            "No models returned by the host."
-                        } else {
-                            "Connect to Codex to load models."
-                        }));
-                        if ui.add_enabled(chat.joined, Button::new("Retry")).clicked() {
-                            chat.refresh_models();
-                        }
-                    }
-                });
+                } else {
+                    ui.weak(&file.name);
+                }
+            }
         });
-    let model = chat.model(&draft.model);
-    let effort =
-        nonempty(&draft.effort).or_else(|| model.and_then(|model| model.effort.as_deref()));
-    let label = effort.map_or_else(|| "Reasoning".to_owned(), reasoning_label);
-    let button =
-        selector_button(ui, &label, effort_width, height).on_hover_text("Reasoning effort");
-    egui::Popup::menu(&button)
-        .align(egui::RectAlign::TOP_END)
-        .align_alternatives(&[])
-        .width(effort_width.max(130.0))
-        .show(|ui| {
+        row.measured_height = Some((ui.next_widget_position().y - start).max(1.0));
+    }
+    if skipped > 0.0 {
+        ui.add_space(skipped);
+    }
+}
+
+fn composer_models(
+    ui: &mut Ui,
+    chat: &mut Chat,
+    draft: &mut Draft,
+    width: f32,
+    height: f32,
+    top: f32,
+) -> bool {
+    let model_label = nonempty(&draft.model).unwrap_or("Default model");
+    let short_label = model_label.strip_prefix("gpt-").unwrap_or(model_label);
+    let effort = nonempty(&draft.effort).or_else(|| {
+        chat.model(&draft.model)
+            .and_then(|model| model.effort.as_deref())
+    });
+    let reasoning = effort
+        .map(reasoning_label)
+        .unwrap_or_else(|| "Reasoning".into());
+    let button = ui
+        .add_sized(
+            [width, height],
+            Button::new(short_label)
+                .right_text(RichText::new(reasoning).small().color(SIDEBAR_ACCENT))
+                .truncate(),
+        )
+        .on_hover_text("Model and reasoning");
+    if button.clicked() {
+        chat.choosing_model = false;
+    }
+    let menu_width = ui.clip_rect().width().min(224.0);
+    composer_popup(
+        &button,
+        ui,
+        menu_width,
+        egui::RectAlign::TOP_END,
+        top,
+        |ui| {
+            if chat.choosing_model {
+                if ui.small_button("‹ Reasoning").clicked() {
+                    chat.choosing_model = false;
+                }
+                ui.strong("Model");
+                if menu_choice(ui, "Default model", None, draft.model.is_empty()) {
+                    draft.model.clear();
+                    draft.effort.clear();
+                    chat.choosing_model = false;
+                }
+                for model in &chat.models {
+                    if menu_choice(ui, &model.id, None, draft.model == model.id) {
+                        draft.model.clone_from(&model.id);
+                        draft.effort = model.effort.clone().unwrap_or_default();
+                        chat.choosing_model = false;
+                    }
+                }
+                if chat.models_stream.is_some() {
+                    ui.spinner();
+                } else if chat.models.is_empty() || chat.models_error.is_some() {
+                    ui.label(chat.models_error.as_deref().unwrap_or(if chat.joined {
+                        "No models returned by the host."
+                    } else {
+                        "Connect to Codex to load models."
+                    }));
+                    if ui.add_enabled(chat.joined, Button::new("Retry")).clicked() {
+                        chat.refresh_models();
+                    }
+                }
+                return;
+            }
+            ui.strong("Reasoning");
+            let model = chat.model(&draft.model);
             if let Some(model) = model.filter(|model| !model.efforts.is_empty()) {
                 for effort in &model.efforts {
-                    if ui
-                        .selectable_label(
-                            draft.effort == *effort
-                                || (draft.effort.is_empty()
-                                    && model.effort.as_ref() == Some(effort)),
-                            reasoning_label(effort),
-                        )
-                        .clicked()
-                    {
+                    let selected = draft.effort == *effort
+                        || (draft.effort.is_empty() && model.effort.as_ref() == Some(effort));
+                    if menu_choice(ui, &reasoning_label(effort), None, selected) {
                         draft.model.clone_from(&model.id);
                         draft.effort.clone_from(effort);
                         ui.close();
@@ -1171,24 +1407,75 @@ fn composer_models(ui: &mut Ui, chat: &mut Chat, draft: &mut Draft, height: f32)
                     "Choose a model to see its reasoning options."
                 });
             }
-        });
+            ui.separator();
+            if menu_choice(
+                ui,
+                "Change model",
+                Some(model_label_for_menu(draft, chat)),
+                false,
+            ) {
+                chat.choosing_model = true;
+            }
+        },
+    )
 }
 
-fn selector_button(ui: &mut Ui, label: &str, width: f32, height: f32) -> egui::Response {
-    let response = ui.add_sized(
-        [width, height],
-        Button::new(label).right_text("    ").truncate(),
-    );
-    let center = response.rect.right_center() - vec2(10.0, 0.0);
-    ui.painter().add(egui::Shape::line(
-        vec![
-            center + vec2(-3.0, -1.5),
-            center + vec2(0.0, 1.5),
-            center + vec2(3.0, -1.5),
-        ],
-        Stroke::new(1.3, ui.style().interact(&response).text_color()),
-    ));
-    response
+fn model_label_for_menu<'a>(draft: &'a Draft, chat: &'a Chat) -> &'a str {
+    nonempty(&draft.model)
+        .or_else(|| chat.model("").map(|model| model.id.as_str()))
+        .unwrap_or("Default model")
+}
+
+fn composer_popup(
+    button: &egui::Response,
+    ui: &Ui,
+    width: f32,
+    align: egui::RectAlign,
+    top: f32,
+    content: impl FnOnce(&mut Ui),
+) -> bool {
+    let frame = Frame::popup(ui.style())
+        .corner_radius(14)
+        .inner_margin(8)
+        .fill(Color32::from_rgb(37, 36, 41))
+        .stroke(Stroke::new(1.0, Color32::from_gray(67)));
+    let height = (button.rect.top() - top - 24.0).clamp(42.0, 240.0);
+    egui::Popup::menu(button)
+        .align(align)
+        .align_alternatives(&[])
+        .gap(5.0)
+        .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+        .width(width)
+        .frame(frame)
+        .show(|ui| {
+            ui.set_width((width - 16.0).max(1.0));
+            egui::ScrollArea::vertical()
+                .max_height(height)
+                .min_scrolled_height(0.0)
+                .auto_shrink([false, true])
+                .show(ui, content);
+        })
+        .is_some()
+}
+
+fn menu_choice(ui: &mut Ui, label: &str, detail: Option<&str>, selected: bool) -> bool {
+    let title = RichText::new(label).strong();
+    let button = Button::selectable(selected, title)
+        .right_text("    ")
+        .wrap();
+    let response = ui.add_sized([ui.available_width(), 25.0], button);
+    if selected {
+        ui.painter().circle_filled(
+            response.rect.right_center() - vec2(11.0, 0.0),
+            3.0,
+            SIDEBAR_ACCENT,
+        );
+    }
+    if let Some(detail) = detail {
+        ui.add(egui::Label::new(RichText::new(detail).weak().small()).wrap());
+        ui.add_space(4.0);
+    }
+    response.clicked()
 }
 
 fn reasoning_label(effort: &str) -> String {
@@ -1210,39 +1497,43 @@ fn permission_label(permission: &str) -> &'static str {
 }
 
 fn composer_permissions(ui: &mut Ui, chat: &mut Chat) {
-    if ui
-        .selectable_label(chat.permission == "read", "Read only")
-        .clicked()
-    {
-        chat.permission = "read";
-        chat.confirm_full = false;
-    }
-    if ui
-        .selectable_label(chat.permission == "workspace", "Workspace")
-        .clicked()
-    {
-        chat.permission = "workspace";
-        chat.confirm_full = false;
-    }
-    if ui
-        .selectable_label(chat.permission == "full", "Full access")
-        .clicked()
-        && chat.permission != "full"
-    {
-        chat.confirm_full = true;
-    }
-    if chat.confirm_full {
-        ui.weak("Allow Codex to run unrestricted commands on this host and operate the selected desktop.");
-        if ui.button("Enable Full access").clicked() {
-            chat.permission = "full";
-            chat.confirm_full = false;
+    ui.strong("Permissions");
+    for (mode, detail) in [
+        ("read", "Inspect project files with a read-only sandbox."),
+        (
+            "workspace",
+            "Edit project files and run commands in the workspace sandbox.",
+        ),
+        (
+            "full",
+            "Run unrestricted commands on the host and control the selected desktop.",
+        ),
+    ] {
+        if menu_choice(
+            ui,
+            permission_label(mode),
+            Some(detail),
+            chat.permission == mode,
+        ) {
+            if mode == "full" && chat.permission != "full" {
+                chat.confirm_full = true;
+            } else {
+                chat.permission = mode;
+                chat.confirm_full = false;
+                ui.close();
+            }
         }
+    }
+    if chat.confirm_full && ui.button("Enable Full access").clicked() {
+        chat.permission = "full";
+        chat.confirm_full = false;
+        ui.close();
     }
 }
 
 fn message_row(
     ui: &mut Ui,
-    row: &Message,
+    row: &mut Message,
     markdown: &mut egui_commonmark::CommonMarkCache,
     clipboard: &mut Option<String>,
 ) {
@@ -1292,7 +1583,10 @@ fn message_row(
                     ui.visuals().text_color()
                 };
                 if row.role == "assistant" {
-                    ui.vertical(|ui| responsive_markdown(ui, markdown, &row.text))
+                    let source = row
+                        .formatted
+                        .get_or_insert_with(|| prepare_markdown(&row.text).into_owned());
+                    ui.vertical(|ui| responsive_markdown(ui, markdown, source))
                         .response
                         .context_menu(|ui| copy_row(ui, row, clipboard));
                     return;
@@ -1312,13 +1606,19 @@ fn message_row(
 fn responsive_markdown(ui: &mut Ui, markdown: &mut egui_commonmark::CommonMarkCache, source: &str) {
     use pulldown_cmark::{Event, Options, Parser, Tag, TagEnd};
 
-    let mut events = Parser::new_ext(source, Options::ENABLE_TABLES).into_offset_iter();
+    let parser = Parser::new_ext(source, Options::ENABLE_TABLES);
+    let references = parser
+        .reference_definitions()
+        .iter()
+        .map(|(_, definition)| &source[definition.span.clone()])
+        .collect::<Vec<_>>();
+    let mut events = parser.into_offset_iter();
     let mut from = 0;
     while let Some((event, span)) = events.next() {
         if !matches!(event, Event::Start(Tag::Table(_))) {
             continue;
         }
-        render_markdown(ui, markdown, &source[from..span.start]);
+        render_markdown(ui, markdown, &source[from..span.start], &references);
         let mut headings = Vec::new();
         let mut cells = Vec::new();
         for (event, range) in events.by_ref() {
@@ -1336,7 +1636,7 @@ fn responsive_markdown(ui: &mut Ui, markdown: &mut egui_commonmark::CommonMarkCa
                         {
                             ui.add(egui::Label::new(RichText::new(*heading).weak().small()).wrap());
                         }
-                        render_markdown(ui, markdown, value);
+                        render_markdown(ui, markdown, value, &references);
                     }
                 }
                 Event::End(TagEnd::Table) => break,
@@ -1345,16 +1645,129 @@ fn responsive_markdown(ui: &mut Ui, markdown: &mut egui_commonmark::CommonMarkCa
         }
         from = span.end;
     }
-    render_markdown(ui, markdown, &source[from..]);
+    render_markdown(
+        ui,
+        markdown,
+        &source[from..],
+        if from == 0 { &[] } else { &references },
+    );
 }
 
-fn render_markdown(ui: &mut Ui, markdown: &mut egui_commonmark::CommonMarkCache, source: &str) {
+// Match Pip's chat line breaks and linkify bare web URLs outside Markdown links and code.
+fn prepare_markdown(source: &str) -> std::borrow::Cow<'_, str> {
+    use pulldown_cmark::{
+        Event, LinkType, Options, Parser, Tag, TagEnd, utils::TextMergeWithOffset,
+    };
+    if !source.contains(['\n', '!']) && !source.contains("http") {
+        return source.into();
+    }
+    let mut out = String::new();
+    let mut at = 0;
+    let mut literal = 0;
+    let mut remote_image = false;
+    let options = Options::ENABLE_TABLES | Options::ENABLE_FOOTNOTES | Options::ENABLE_TASKLISTS;
+    let events = Parser::new_ext(source, options).into_offset_iter();
+    for (event, span) in TextMergeWithOffset::new(events) {
+        match event {
+            // External Markdown images remain explicit links. Data images render inline.
+            Event::Start(Tag::Image {
+                dest_url,
+                link_type: LinkType::Inline,
+                ..
+            }) if span.start >= at
+                && (dest_url.starts_with("https://") || dest_url.starts_with("http://")) =>
+            {
+                out.push_str(&source[at..span.start]);
+                out.push_str(
+                    source[span.clone()]
+                        .strip_prefix('!')
+                        .unwrap_or(&source[span.clone()]),
+                );
+                at = span.end;
+                remote_image = true;
+                literal += 1;
+            }
+            Event::Start(Tag::Link { .. } | Tag::Image { .. } | Tag::CodeBlock(_)) => literal += 1,
+            Event::End(TagEnd::Image) if remote_image => {
+                remote_image = false;
+                literal -= 1;
+            }
+            Event::End(TagEnd::Link | TagEnd::Image | TagEnd::CodeBlock) => literal -= 1,
+            Event::SoftBreak if literal == 0 && span.start >= at => {
+                out.push_str(&source[at..span.start]);
+                out.push_str("  ");
+                at = span.start;
+            }
+            Event::Text(_) if literal == 0 && span.start >= at => {
+                let content = &source[span.clone()];
+                for (offset, _) in content.match_indices("http") {
+                    let rest = &content[offset..];
+                    if !rest.starts_with("https://") && !rest.starts_with("http://") {
+                        continue;
+                    }
+                    if offset > 0
+                        && content[..offset].ends_with(|c: char| c.is_alphanumeric() || c == '_')
+                    {
+                        continue;
+                    }
+                    let url = rest
+                        .split(|c: char| c.is_whitespace() || matches!(c, '<' | '>' | '"' | '`'))
+                        .next()
+                        .unwrap_or_default()
+                        .trim_end_matches(['.', ',', ';', ':', '!', '?', '\'']);
+                    let mut end = url.len();
+                    for (open, close) in [('(', ')'), ('[', ']'), ('{', '}')] {
+                        let extra = url
+                            .matches(close)
+                            .count()
+                            .saturating_sub(url.matches(open).count());
+                        for _ in 0..extra {
+                            if url[..end].ends_with(close) {
+                                end -= 1;
+                            }
+                        }
+                    }
+                    let url = &url[..end];
+                    let start = span.start + offset;
+                    if start < at || url.len() <= "https://".len() {
+                        continue;
+                    }
+                    out.push_str(&source[at..start]);
+                    out.push('<');
+                    out.push_str(url);
+                    out.push('>');
+                    at = start + url.len();
+                }
+            }
+            _ => {}
+        }
+    }
+    if at == 0 {
+        return source.into();
+    }
+    out.push_str(&source[at..]);
+    out.into()
+}
+
+fn render_markdown(
+    ui: &mut Ui,
+    markdown: &mut egui_commonmark::CommonMarkCache,
+    source: &str,
+    references: &[&str],
+) {
     if !source.trim().is_empty() {
         // Each block gets its own width so a long token cannot widen later paragraphs.
         let available = ui.available_rect_before_wrap();
         ui.scope_builder(UiBuilder::new().max_rect(available), |ui| {
             ui.set_max_width(available.width());
             ui.visuals_mut().widgets.noninteractive.fg_stroke.color = Color32::from_gray(214);
+            let with_refs;
+            let source = if references.is_empty() {
+                source
+            } else {
+                with_refs = format!("{source}\n\n{}", references.join("\n"));
+                &with_refs
+            };
             egui_commonmark::CommonMarkViewer::new().show(ui, markdown, source);
         });
     }

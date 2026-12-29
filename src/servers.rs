@@ -260,6 +260,16 @@ impl Servers {
             .collect()
     }
 
+    pub(super) fn project_connection(&self, host: &str) -> Option<&str> {
+        self.sessions
+            .get(host)
+            .map(|session| session.status.state.as_str())
+    }
+
+    pub(super) fn remembers_host(&self, host: &str) -> bool {
+        self.remembered.contains_key(host)
+    }
+
     pub(super) fn has_connections(&self) -> bool {
         !self.sessions.is_empty() || !self.remembered.is_empty()
     }
