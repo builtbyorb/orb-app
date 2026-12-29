@@ -133,13 +133,16 @@ struct Media {
 struct Model {
     id: String,
     efforts: Vec<String>,
-    effort: String,
+    effort: Option<String>,
+    #[serde(default)]
+    preferred: bool,
 }
 
 struct Chat {
     selected: Selection,
     stream: Option<Stream>,
     models_stream: Option<Stream>,
+    models_error: Option<String>,
     tool: Option<(String, bool, Stream)>,
     models: Vec<Model>,
     messages: Vec<Message>,
@@ -171,6 +174,7 @@ impl Chat {
             selected,
             stream: None,
             models_stream: None,
+            models_error: None,
             tool: None,
             models: Vec::new(),
             messages: Vec::new(),
@@ -202,6 +206,22 @@ impl Chat {
             &self.selected.host,
             json!({"mode":mode,"root":self.selected.project.root,"pid":self.selected.project.pid}),
         )
+    }
+
+    fn refresh_models(&mut self) {
+        self.models_stream = self.open("models");
+        self.models_error = self
+            .models_stream
+            .is_none()
+            .then(|| "Couldn’t contact the Codex host.".into());
+    }
+
+    fn model(&self, model: &str) -> Option<&Model> {
+        if model.is_empty() {
+            self.models.iter().find(|model| model.preferred)
+        } else {
+            self.models.iter().find(|candidate| candidate.id == model)
+        }
     }
 
     fn send(&mut self, mut request: Value) -> Option<u64> {
@@ -294,11 +314,26 @@ impl Chat {
         if let Some(stream) = &mut self.models_stream {
             match stream.read() {
                 Ok(Some(event)) => {
-                    self.models =
-                        serde_json::from_value(event["models"].clone()).unwrap_or_default();
+                    match serde_json::from_value(event["models"].clone()) {
+                        Ok(models) => {
+                            self.models = models;
+                            self.models_error = None;
+                        }
+                        Err(_) => {
+                            self.models_error = Some(
+                                event["error"]
+                                    .as_str()
+                                    .unwrap_or("The host didn’t return a model list.")
+                                    .to_owned(),
+                            );
+                        }
+                    }
                     self.models_stream = None;
                 }
-                Err(()) => self.models_stream = None,
+                Err(()) => {
+                    self.models_stream = None;
+                    self.models_error = Some("Couldn’t load models from the Codex host.".into());
+                }
                 Ok(None) => {}
             }
         }
@@ -377,7 +412,7 @@ impl Chat {
                     self.joined = true;
                     self.error = None;
                     if self.models.is_empty() {
-                        self.models_stream = self.open("models");
+                        self.refresh_models();
                     }
                 }
                 if self
@@ -866,9 +901,12 @@ fn chat_view(ui: &mut Ui, chat: &mut Chat, draft: &mut Draft, online: bool, save
             ui.add(egui::Label::new(RichText::new(&chat.selected.label).weak()).truncate());
         });
     });
-    let editor_height = if bounds.height() < 250.0 { 34.0 } else { 61.0 };
+    let editor_height = if bounds.height() < 250.0 { 29.0 } else { 43.0 };
+    let toolbar_height = 29.0;
     let bottom = bounds.bottom() - 6.0;
-    let composer_top = (bottom - editor_height - 48.0).max(bar.bottom());
+    let composer_height =
+        editor_height + 2.0 * toolbar_height + 16.0 + 3.0 * ui.spacing().item_spacing.y;
+    let composer_top = (bottom - composer_height).max(bar.bottom());
     let history = Rect::from_min_max(
         pos2(bar.left(), bar.bottom()),
         pos2(bar.right(), composer_top - 4.0),
@@ -881,6 +919,8 @@ fn chat_view(ui: &mut Ui, chat: &mut Chat, draft: &mut Draft, online: bool, save
                 .layout(Layout::top_down(Align::Min)),
             |ui| {
                 ui.set_clip_rect(ui.clip_rect().intersect(history));
+                ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Wrap);
+                ui.set_width(history.width());
                 egui::ScrollArea::vertical()
                     .id_salt(chat.selected.key())
                     .auto_shrink([false, false])
@@ -985,28 +1025,37 @@ fn chat_view(ui: &mut Ui, chat: &mut Chat, draft: &mut Draft, online: bool, save
                 .inner_margin(8)
                 .show(ui, |ui| {
                     ui.set_width(ui.available_width());
-                    ui.add_sized(
-                        [ui.available_width(), editor_height],
-                        egui::TextEdit::multiline(&mut draft.text)
-                            .hint_text("Ask Codex…")
-                            .frame(Frame::NONE)
-                            .desired_rows(1),
-                    );
+                    egui::ScrollArea::vertical()
+                        .id_salt("composer-draft")
+                        .max_height(editor_height)
+                        .min_scrolled_height(0.0)
+                        .auto_shrink([false, false])
+                        .show(ui, |ui| {
+                            ui.add(
+                                egui::TextEdit::multiline(&mut draft.text)
+                                    .hint_text("Ask Codex…")
+                                    .frame(Frame::NONE)
+                                    .desired_width(ui.available_width())
+                                    .desired_rows(1),
+                            );
+                        });
                     ui.horizontal(|ui| {
+                        ui.set_min_height(toolbar_height);
+                        composer_models(ui, chat, draft, toolbar_height);
+                    });
+                    ui.horizontal(|ui| {
+                        ui.set_min_height(toolbar_height);
+                        let permissions = ui.add_sized(
+                            [0.0, toolbar_height],
+                            Button::new(permission_label(chat.permission)),
+                        );
+                        egui::Popup::menu(&permissions)
+                            .align(egui::RectAlign::TOP_START)
+                            .align_alternatives(&[])
+                            .show(|ui| composer_permissions(ui, chat));
+
                         let ready =
                             chat.joined && !draft.text.trim().is_empty() && chat.pending.is_none();
-                        if ui
-                            .add_enabled(
-                                ready,
-                                Button::new(
-                                    RichText::new(if chat.running { "Queue" } else { "Send" })
-                                        .color(SIDEBAR_ACCENT),
-                                ),
-                            )
-                            .clicked()
-                        {
-                            chat.submit(draft, false);
-                        }
                         if chat.running {
                             if ui
                                 .add_enabled(ready && chat.turn.is_some(), Button::new("Steer"))
@@ -1021,7 +1070,18 @@ fn chat_view(ui: &mut Ui, chat: &mut Chat, draft: &mut Draft, online: bool, save
                             chat.send(json!({"op":"resume"}));
                         }
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            ui.menu_button("Options", |ui| composer_options(ui, chat, draft));
+                            if ui
+                                .add_enabled(
+                                    ready,
+                                    Button::new(
+                                        RichText::new(if chat.running { "Queue" } else { "Send" })
+                                            .color(SIDEBAR_ACCENT),
+                                    ),
+                                )
+                                .clicked()
+                            {
+                                chat.submit(draft, false);
+                            }
                         });
                     });
                 });
@@ -1029,37 +1089,127 @@ fn chat_view(ui: &mut Ui, chat: &mut Chat, draft: &mut Draft, online: bool, save
     );
 }
 
-fn composer_options(ui: &mut Ui, chat: &mut Chat, draft: &mut Draft) {
-    egui::ComboBox::from_id_salt("model")
-        .selected_text(nonempty(&draft.model).unwrap_or("Default model"))
-        .show_ui(ui, |ui| {
-            if ui
-                .selectable_label(draft.model.is_empty(), "Default model")
-                .clicked()
-            {
-                draft.model.clear();
-                draft.effort.clear();
-            }
-            for model in &chat.models {
-                if ui
-                    .selectable_label(model.id == draft.model, &model.id)
-                    .clicked()
-                {
-                    draft.model.clone_from(&model.id);
-                    draft.effort.clone_from(&model.effort);
+fn composer_models(ui: &mut Ui, chat: &mut Chat, draft: &mut Draft, height: f32) {
+    let width = ui.available_width();
+    let gap = ui.spacing().item_spacing.x;
+    let model_width = (width - gap) * 0.58;
+    let effort_width = width - model_width - gap;
+    let model_label = nonempty(&draft.model).unwrap_or("Default model");
+    let button = selector_button(ui, model_label, model_width, height).on_hover_text("Model");
+    egui::Popup::menu(&button)
+        .align(egui::RectAlign::TOP_START)
+        .align_alternatives(&[])
+        .width(width)
+        .show(|ui| {
+            ui.set_width(width - 16.0);
+            egui::ScrollArea::vertical()
+                .max_height(185.0)
+                .show(ui, |ui| {
+                    if ui
+                        .selectable_label(draft.model.is_empty(), "Default model")
+                        .clicked()
+                    {
+                        draft.model.clear();
+                        draft.effort.clear();
+                        ui.close();
+                    }
+                    for model in &chat.models {
+                        if ui
+                            .selectable_label(draft.model == model.id, &model.id)
+                            .clicked()
+                        {
+                            draft.model.clone_from(&model.id);
+                            draft.effort = model.effort.clone().unwrap_or_default();
+                            ui.close();
+                        }
+                    }
+                    if chat.models_stream.is_some() {
+                        ui.spinner();
+                    } else if chat.models.is_empty() || chat.models_error.is_some() {
+                        ui.label(chat.models_error.as_deref().unwrap_or(if chat.joined {
+                            "No models returned by the host."
+                        } else {
+                            "Connect to Codex to load models."
+                        }));
+                        if ui.add_enabled(chat.joined, Button::new("Retry")).clicked() {
+                            chat.refresh_models();
+                        }
+                    }
+                });
+        });
+    let model = chat.model(&draft.model);
+    let effort =
+        nonempty(&draft.effort).or_else(|| model.and_then(|model| model.effort.as_deref()));
+    let label = effort.map_or_else(|| "Reasoning".to_owned(), reasoning_label);
+    let button =
+        selector_button(ui, &label, effort_width, height).on_hover_text("Reasoning effort");
+    egui::Popup::menu(&button)
+        .align(egui::RectAlign::TOP_END)
+        .align_alternatives(&[])
+        .width(effort_width.max(130.0))
+        .show(|ui| {
+            if let Some(model) = model.filter(|model| !model.efforts.is_empty()) {
+                for effort in &model.efforts {
+                    if ui
+                        .selectable_label(
+                            draft.effort == *effort
+                                || (draft.effort.is_empty()
+                                    && model.effort.as_ref() == Some(effort)),
+                            reasoning_label(effort),
+                        )
+                        .clicked()
+                    {
+                        draft.model.clone_from(&model.id);
+                        draft.effort.clone_from(effort);
+                        ui.close();
+                    }
                 }
+            } else {
+                ui.weak(if model.is_some() {
+                    "This model has no reasoning options."
+                } else {
+                    "Choose a model to see its reasoning options."
+                });
             }
         });
-    if let Some(model) = chat.models.iter().find(|model| model.id == draft.model) {
-        egui::ComboBox::from_id_salt("effort")
-            .selected_text(nonempty(&draft.effort).unwrap_or("Reasoning"))
-            .show_ui(ui, |ui| {
-                for effort in &model.efforts {
-                    ui.selectable_value(&mut draft.effort, effort.clone(), effort);
-                }
-            });
+}
+
+fn selector_button(ui: &mut Ui, label: &str, width: f32, height: f32) -> egui::Response {
+    let response = ui.add_sized(
+        [width, height],
+        Button::new(label).right_text("    ").truncate(),
+    );
+    let center = response.rect.right_center() - vec2(10.0, 0.0);
+    ui.painter().add(egui::Shape::line(
+        vec![
+            center + vec2(-3.0, -1.5),
+            center + vec2(0.0, 1.5),
+            center + vec2(3.0, -1.5),
+        ],
+        Stroke::new(1.3, ui.style().interact(&response).text_color()),
+    ));
+    response
+}
+
+fn reasoning_label(effort: &str) -> String {
+    if effort == "xhigh" {
+        return "Extra high".into();
     }
-    ui.separator();
+    let mut chars = effort.chars();
+    chars.next().map_or_else(String::new, |first| {
+        first.to_uppercase().chain(chars).collect()
+    })
+}
+
+fn permission_label(permission: &str) -> &'static str {
+    match permission {
+        "full" => "Full access",
+        "workspace" => "Workspace",
+        _ => "Read only",
+    }
+}
+
+fn composer_permissions(ui: &mut Ui, chat: &mut Chat) {
     if ui
         .selectable_label(chat.permission == "read", "Read only")
         .clicked()
@@ -1097,11 +1247,23 @@ fn message_row(
     clipboard: &mut Option<String>,
 ) {
     if row.role == "tool" {
-        egui::CollapsingHeader::new(format!("›_  {}    {}", row.title, row.status))
-            .id_salt("tool")
-            .show(ui, |ui| {
-                ui.monospace(&row.text);
-            });
+        egui::collapsing_header::CollapsingState::load_with_default_open(
+            ui.ctx(),
+            ui.make_persistent_id("tool"),
+            false,
+        )
+        .show_header(ui, |ui| {
+            let title = format!("{}  ·  {}", row.title, row.status);
+            ui.add(egui::Label::new(&title).truncate())
+                .on_hover_text(title);
+        })
+        .body(|ui| {
+            ui.add(
+                egui::Label::new(RichText::new(&row.text).monospace())
+                    .wrap()
+                    .selectable(true),
+            );
+        });
         return;
     }
     let user = row.role == "user";
@@ -1130,8 +1292,7 @@ fn message_row(
                     ui.visuals().text_color()
                 };
                 if row.role == "assistant" {
-                    egui_commonmark::CommonMarkViewer::new()
-                        .show(ui, markdown, &row.text)
+                    ui.vertical(|ui| responsive_markdown(ui, markdown, &row.text))
                         .response
                         .context_menu(|ui| copy_row(ui, row, clipboard));
                     return;
@@ -1145,6 +1306,58 @@ fn message_row(
             });
     });
     ui.add_space(4.0);
+}
+
+// Render each table row as a compact group of labeled values on narrow screens.
+fn responsive_markdown(ui: &mut Ui, markdown: &mut egui_commonmark::CommonMarkCache, source: &str) {
+    use pulldown_cmark::{Event, Options, Parser, Tag, TagEnd};
+
+    let mut events = Parser::new_ext(source, Options::ENABLE_TABLES).into_offset_iter();
+    let mut from = 0;
+    while let Some((event, span)) = events.next() {
+        if !matches!(event, Event::Start(Tag::Table(_))) {
+            continue;
+        }
+        render_markdown(ui, markdown, &source[from..span.start]);
+        let mut headings = Vec::new();
+        let mut cells = Vec::new();
+        for (event, range) in events.by_ref() {
+            match event {
+                Event::Start(Tag::TableCell) => cells.push(source[range].trim()),
+                Event::End(TagEnd::TableHead) => headings = std::mem::take(&mut cells),
+                Event::End(TagEnd::TableRow) => {
+                    ui.separator();
+                    for (column, value) in cells.drain(..).enumerate() {
+                        if value.is_empty() {
+                            continue;
+                        }
+                        if let Some(heading) =
+                            headings.get(column).filter(|heading| !heading.is_empty())
+                        {
+                            ui.add(egui::Label::new(RichText::new(*heading).weak().small()).wrap());
+                        }
+                        render_markdown(ui, markdown, value);
+                    }
+                }
+                Event::End(TagEnd::Table) => break,
+                _ => {}
+            }
+        }
+        from = span.end;
+    }
+    render_markdown(ui, markdown, &source[from..]);
+}
+
+fn render_markdown(ui: &mut Ui, markdown: &mut egui_commonmark::CommonMarkCache, source: &str) {
+    if !source.trim().is_empty() {
+        // Each block gets its own width so a long token cannot widen later paragraphs.
+        let available = ui.available_rect_before_wrap();
+        ui.scope_builder(UiBuilder::new().max_rect(available), |ui| {
+            ui.set_max_width(available.width());
+            ui.visuals_mut().widgets.noninteractive.fg_stroke.color = Color32::from_gray(214);
+            egui_commonmark::CommonMarkViewer::new().show(ui, markdown, source);
+        });
+    }
 }
 
 fn copy_row(ui: &mut Ui, row: &Message, clipboard: &mut Option<String>) {
