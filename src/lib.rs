@@ -4,7 +4,10 @@ use eframe::egui::{
     self, Align, Align2, Button, Color32, Frame, Id, Key, Layout, Modifiers, Pos2, Rect, Sense,
     Stroke, StrokeKind, TextEdit, Ui, UiBuilder, pos2, vec2,
 };
-use jni::{jni_sig, jni_str, objects::JObject};
+use jni::{
+    jni_sig, jni_str,
+    objects::{JObject, JString},
+};
 use semver::Version;
 use serde::Deserialize;
 use std::{io::Read, sync::mpsc, time::Duration};
@@ -25,14 +28,21 @@ struct Release {
 struct Asset {
     name: String,
     browser_download_url: String,
+    digest: Option<String>,
+    size: i64,
 }
 
 enum Update {
     Idle,
     Checking(mpsc::Receiver<Update>),
     Current,
-    Available { version: Version, url: String },
-    Failed(&'static str),
+    Available {
+        url: String,
+        sha256: String,
+        size: i64,
+    },
+    Installing(String),
+    Failed(String),
 }
 
 fn check_update() -> Update {
@@ -47,33 +57,47 @@ fn check_update() -> Update {
         .call()
     {
         Ok(response) => response,
-        Err(ureq::Error::Status(404, _)) => return Update::Failed("No release is published yet."),
-        Err(_) => return Update::Failed("Couldn’t check GitHub. Try again."),
+        Err(ureq::Error::Status(404, _)) => {
+            return Update::Failed("No release is published yet.".into());
+        }
+        Err(_) => return Update::Failed("Couldn’t check GitHub. Try again.".into()),
     };
     let Ok(release) =
         serde_json::from_reader::<_, Release>(response.into_reader().take(512 * 1024))
     else {
-        return Update::Failed("GitHub returned an invalid release.");
+        return Update::Failed("GitHub returned an invalid release.".into());
     };
     let Some(version) = release
         .tag_name
         .strip_prefix('v')
         .and_then(|tag| Version::parse(tag).ok())
     else {
-        return Update::Failed("The release has an invalid version.");
+        return Update::Failed("The release has an invalid version.".into());
     };
     if version <= Version::parse(VERSION).expect("Cargo package version is valid") {
         return Update::Current;
     }
     let url = format!("{DOWNLOAD_BASE}/v{version}/{APK}");
-    if !release
+    let Some(asset) = release
         .assets
-        .iter()
-        .any(|asset| asset.name == APK && asset.browser_download_url == url)
-    {
-        return Update::Failed("This release has no Android APK.");
+        .into_iter()
+        .find(|asset| asset.name == APK && asset.browser_download_url == url && asset.size > 0)
+    else {
+        return Update::Failed("This release has no Android APK.".into());
+    };
+    let Some(sha256) = asset
+        .digest
+        .as_deref()
+        .and_then(|digest| digest.strip_prefix("sha256:"))
+        .filter(|hex| hex.len() == 64 && hex.bytes().all(|digit| digit.is_ascii_hexdigit()))
+    else {
+        return Update::Failed("The release has no valid APK checksum.".into());
+    };
+    Update::Available {
+        url,
+        sha256: sha256.into(),
+        size: asset.size,
     }
-    Update::Available { version, url }
 }
 
 struct Orb {
@@ -84,20 +108,39 @@ struct Orb {
 }
 
 impl Orb {
-    fn open_update(&self, url: &str) -> jni::errors::Result<bool> {
-        // AndroidApp owns these borrowed Java references while Orb is running.
+    fn start_update(&self, url: &str, sha256: &str, size: i64) -> jni::errors::Result<()> {
+        // AndroidApp owns these borrowed JNI references while Orb is running.
         let vm = unsafe { jni::JavaVM::from_raw(self.activity.vm_as_ptr().cast()) };
         let raw = self.activity.activity_as_ptr() as jni::sys::jobject;
         vm.attach_current_thread(|env| {
             let activity = unsafe { env.as_cast_raw::<JObject>(&raw)? };
             let url = env.new_string(url)?;
+            let sha256 = env.new_string(sha256)?;
             env.call_method(
                 activity,
-                jni_str!("openUpdate"),
-                jni_sig!("(Ljava/lang/String;)Z"),
-                &[(&url).into()],
+                jni_str!("startUpdate"),
+                jni_sig!("(Ljava/lang/String;Ljava/lang/String;J)V"),
+                &[(&url).into(), (&sha256).into(), size.into()],
             )?
-            .z()
+            .v()
+        })
+    }
+
+    fn installer_status(&self) -> jni::errors::Result<String> {
+        let vm = unsafe { jni::JavaVM::from_raw(self.activity.vm_as_ptr().cast()) };
+        let raw = self.activity.activity_as_ptr() as jni::sys::jobject;
+        vm.attach_current_thread(|env| {
+            let activity = unsafe { env.as_cast_raw::<JObject>(&raw)? };
+            let value = env
+                .call_method(
+                    activity,
+                    jni_str!("updateStatus"),
+                    jni_sig!("()Ljava/lang/String;"),
+                    &[],
+                )?
+                .l()?;
+            let status = env.cast_local::<JString>(value)?;
+            status.try_to_string(env)
         })
     }
 
@@ -190,9 +233,9 @@ impl Orb {
 
     fn update_footer(&mut self, ui: &mut Ui) {
         let (label, enabled) = match &self.update {
-            Update::Checking(_) => ("Checking…".into(), false),
-            Update::Available { version, .. } => (format!("Download v{version}"), true),
-            _ => ("Update".into(), true),
+            Update::Checking(_) => ("Checking…", false),
+            Update::Installing(_) => ("Updating…", false),
+            _ => ("Update", true),
         };
         let clicked = ui
             .add_enabled(
@@ -203,23 +246,20 @@ impl Orb {
             )
             .clicked();
         if clicked {
-            if let Update::Available { url, .. } = &self.update {
-                if !matches!(self.open_update(url), Ok(true)) {
-                    self.update = Update::Failed("Couldn’t open the APK download.");
-                }
-            } else {
-                let (send, reply) = mpsc::channel();
-                let context = ui.ctx().clone();
-                self.update = Update::Checking(reply);
-                std::thread::spawn(move || {
-                    let _ = send.send(check_update());
-                    context.request_repaint();
-                });
-            }
+            let (send, reply) = mpsc::channel();
+            let context = ui.ctx().clone();
+            self.update = Update::Checking(reply);
+            std::thread::spawn(move || {
+                let _ = send.send(check_update());
+                context.request_repaint();
+            });
         }
-        match self.update {
+        match &self.update {
             Update::Current => {
                 ui.weak("You’re up to date");
+            }
+            Update::Installing(message) => {
+                ui.weak(message);
             }
             Update::Failed(message) => {
                 ui.label(message);
@@ -239,9 +279,28 @@ impl eframe::App for Orb {
                 Ok(result) => self.update = result,
                 Err(mpsc::TryRecvError::Empty) => {}
                 Err(mpsc::TryRecvError::Disconnected) => {
-                    self.update = Update::Failed("Update check interrupted. Try again.");
+                    self.update = Update::Failed("Update check interrupted. Try again.".into());
                 }
             }
+        }
+
+        if let Update::Available { url, sha256, size } = &self.update {
+            self.update = if self.start_update(url, sha256, *size).is_ok() {
+                Update::Installing("Preparing update…".into())
+            } else {
+                Update::Failed("Couldn’t start the Android updater.".into())
+            };
+        }
+        if matches!(self.update, Update::Installing(_)) {
+            self.update = match self.installer_status() {
+                Ok(status) if status == "done" => Update::Current,
+                Ok(status) if status.starts_with("busy:") => {
+                    ui.ctx().request_repaint_after(Duration::from_millis(250));
+                    Update::Installing(status[5..].into())
+                }
+                Ok(status) if status.starts_with("error:") => Update::Failed(status[6..].into()),
+                _ => Update::Failed("Update interrupted. Try again.".into()),
+            };
         }
 
         egui::CentralPanel::default()

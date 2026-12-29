@@ -20,7 +20,7 @@ cp target/aarch64-linux-android/release/liborb_app.so "$out/lib/arm64-v8a/"
 
 "$tools/aapt" package -f -M android/AndroidManifest.xml -I "$platform" -F "$out/base.apk"
 javac --release 8 -cp "$platform" -d "$out/classes" android/OrbActivity.java
-"$tools/d8" --lib "$platform" --min-api 28 --output "$out"     "$out/classes/io/github/builtbyorb/orb/OrbActivity.class"
+"$tools/d8" --lib "$platform" --min-api 28 --output "$out"     "$out"/classes/io/github/builtbyorb/orb/OrbActivity*.class
 cd "$out"
 zip -q -0 base.apk classes.dex lib/arm64-v8a/liborb_app.so
 "$tools/zipalign" -f -P 16 4 base.apk aligned.apk
