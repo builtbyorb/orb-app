@@ -27,7 +27,7 @@ cargo build --locked --release --lib --target aarch64-linux-android --target-dir
 mkdir -p "$out/classes" "$out/lib/arm64-v8a"
 cp target/aarch64-linux-android/release/liborb_app.so "$out/lib/arm64-v8a/"
 
-"$tools/aapt" package -f -M android/AndroidManifest.xml -A android/assets -I "$platform" -F "$out/base.apk"
+"$tools/aapt" package -f -M android/AndroidManifest.xml -S android/res -A android/assets -I "$platform" -F "$out/base.apk"
 javac --release 8 -cp "$platform" -d "$out/classes" android/OrbActivity.java
 "$tools/d8" --lib "$platform" --min-api 28 --output "$out"     "$out"/classes/io/github/builtbyorb/orb/OrbActivity*.class
 cd "$out"
