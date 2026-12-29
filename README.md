@@ -1,6 +1,6 @@
 # Orb
 
-An Android app built with Rust and egui. The first release shows “Hello world” and checks the latest stable GitHub release when you tap **Update**. When a newer version is available, tapping **Download** opens the APK in your browser. Android handles installation.
+An Android app built with Rust and egui. The home screen shows “Hello world”. Open the sidebar with the chevron to view the installed version and tap **Update** to check the latest stable GitHub release. When a newer version is available, tapping **Download** opens the APK in your browser. Android handles installation.
 
 [Download the Android APK](https://github.com/builtbyorb/orb-app/releases/latest)
 

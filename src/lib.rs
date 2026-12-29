@@ -1,6 +1,9 @@
 #![cfg(target_os = "android")]
 
-use eframe::egui;
+use eframe::egui::{
+    self, Align, Align2, Button, Color32, Frame, Id, Key, Layout, Modifiers, Pos2, Rect, Sense,
+    Stroke, StrokeKind, TextEdit, Ui, UiBuilder, pos2, vec2,
+};
 use jni::{jni_sig, jni_str, objects::JObject};
 use semver::Version;
 use serde::Deserialize;
@@ -76,6 +79,8 @@ fn check_update() -> Update {
 struct Orb {
     activity: AndroidApp,
     update: Update,
+    sidebar_open: bool,
+    search: String,
 }
 
 impl Orb {
@@ -95,6 +100,136 @@ impl Orb {
             .z()
         })
     }
+
+    fn sidebar(&mut self, ui: &mut Ui, screen: Rect, safe: Rect, progress: f32) {
+        let width = (screen.width() * 0.77).min(360.0);
+        let left = screen.left() - width * (1.0 - progress);
+        let drawer = Rect::from_min_max(
+            pos2(left, screen.top()),
+            pos2(left + width, screen.bottom()),
+        );
+        ui.painter().rect_filled(
+            screen,
+            0.0,
+            Color32::from_black_alpha((155.0 * progress) as u8),
+        );
+        ui.painter()
+            .rect_filled(drawer, 0.0, Color32::from_rgb(22, 22, 27));
+
+        let outside = Rect::from_min_max(pos2(drawer.right(), screen.top()), screen.right_bottom());
+        let search_id = ui.scope_id().with("sidebar-search");
+        let back = ui.input_mut(|input| {
+            input.consume_key(Modifiers::NONE, Key::Escape)
+                || input.consume_key(Modifiers::NONE, Key::BrowserBack)
+        });
+        if back
+            || ui
+                .interact(outside, ui.scope_id().with("sidebar-scrim"), Sense::click())
+                .clicked()
+        {
+            self.sidebar_open = false;
+            ui.memory_mut(|memory| memory.surrender_focus(search_id));
+        }
+
+        let row = Rect::from_min_size(
+            pos2(drawer.left() + 16.0, safe.top() + 12.0),
+            vec2(width - 32.0, 44.0),
+        );
+        let collapse = Rect::from_min_size(row.right_top() - vec2(44.0, 0.0), vec2(44.0, 44.0));
+        let search = Rect::from_min_max(row.min, pos2(collapse.left() - 9.0, row.bottom()));
+        let accent = Color32::from_rgb(255, 193, 142);
+        let focused = ui.memory(|memory| memory.has_focus(search_id));
+        ui.painter().rect(
+            search,
+            10.0,
+            Color32::from_gray(24),
+            Stroke::new(
+                1.0,
+                if focused {
+                    accent
+                } else {
+                    Color32::from_gray(71)
+                },
+            ),
+            StrokeKind::Inside,
+        );
+        let lens = search.left_center() + vec2(19.0, -2.0);
+        ui.painter()
+            .circle_stroke(lens, 5.0, Stroke::new(1.7, accent));
+        ui.painter().line_segment(
+            [lens + vec2(3.5, 3.5), lens + vec2(7.0, 7.0)],
+            Stroke::new(1.7, accent),
+        );
+        ui.put(
+            Rect::from_min_max(search.min + vec2(34.0, 0.0), search.max - vec2(9.0, 0.0)),
+            TextEdit::singleline(&mut self.search)
+                .id(search_id)
+                .hint_text("Search…")
+                .frame(Frame::NONE)
+                .align(Align2::LEFT_CENTER),
+        );
+        if chevron(ui, collapse, false, "Close sidebar") {
+            ui.memory_mut(|memory| memory.surrender_focus(search_id));
+            self.sidebar_open = false;
+        }
+
+        let footer = Rect::from_min_max(
+            pos2(row.left(), row.bottom() + 8.0),
+            pos2(row.right(), safe.bottom() - 16.0),
+        );
+        if footer.height() < 92.0 {
+            return;
+        }
+        ui.scope_builder(
+            UiBuilder::new()
+                .max_rect(footer)
+                .layout(Layout::bottom_up(Align::Min)),
+            |ui| self.update_footer(ui),
+        );
+    }
+
+    fn update_footer(&mut self, ui: &mut Ui) {
+        let (label, enabled) = match &self.update {
+            Update::Checking(_) => ("Checking…".into(), false),
+            Update::Available { version, .. } => (format!("Download v{version}"), true),
+            _ => ("Update".into(), true),
+        };
+        let clicked = ui
+            .add_enabled(
+                enabled,
+                Button::new(label)
+                    .min_size(vec2(ui.available_width(), 44.0))
+                    .corner_radius(9.0),
+            )
+            .clicked();
+        if clicked {
+            if let Update::Available { url, .. } = &self.update {
+                if !matches!(self.open_update(url), Ok(true)) {
+                    self.update = Update::Failed("Couldn’t open the APK download.");
+                }
+            } else {
+                let (send, reply) = mpsc::channel();
+                let context = ui.ctx().clone();
+                self.update = Update::Checking(reply);
+                std::thread::spawn(move || {
+                    let _ = send.send(check_update());
+                    context.request_repaint();
+                });
+            }
+        }
+        match self.update {
+            Update::Current => {
+                ui.weak("You’re up to date");
+            }
+            Update::Failed(message) => {
+                ui.label(message);
+            }
+            _ => {}
+        }
+        ui.weak(format!("v{VERSION}"));
+        ui.add_space(4.0);
+        ui.separator();
+    }
 }
 
 impl eframe::App for Orb {
@@ -109,61 +244,67 @@ impl eframe::App for Orb {
             }
         }
 
-        egui::CentralPanel::default().show(ui, |ui| {
-            let center = ui.max_rect().center();
-            let greeting = egui::RichText::new("Hello world").size(30.0).strong();
-            ui.put(
-                egui::Rect::from_center_size(center, egui::vec2(ui.available_width(), 44.0)),
-                egui::Label::new(greeting).halign(egui::Align::Center),
-            );
-
-            let controls = egui::Rect::from_min_max(
-                egui::pos2(ui.max_rect().left() + 12.0, center.y + 32.0),
-                egui::pos2(ui.max_rect().right() - 12.0, ui.max_rect().bottom()),
-            );
-            ui.scope_builder(egui::UiBuilder::new().max_rect(controls), |ui| {
-                ui.vertical_centered(|ui| {
-                    let checking = matches!(self.update, Update::Checking(_));
-                    if ui
-                        .add_enabled(
-                            !checking,
-                            egui::Button::new("Update").min_size(egui::vec2(120.0, 44.0)),
-                        )
-                        .clicked()
-                    {
-                        let (send, reply) = mpsc::channel();
-                        let context = ui.ctx().clone();
-                        self.update = Update::Checking(reply);
-                        std::thread::spawn(move || {
-                            let _ = send.send(check_update());
-                            context.request_repaint();
-                        });
+        egui::CentralPanel::default()
+            .frame(Frame::central_panel(ui.style()).inner_margin(0))
+            .show(ui, |ui| {
+                let screen = ui.max_rect();
+                let content = self.activity.content_rect();
+                let scale = ui.ctx().pixels_per_point();
+                let top = (content.top as f32 / scale).max(24.0);
+                let bottom = if content.bottom > content.top {
+                    (screen.height() - content.bottom as f32 / scale).max(24.0)
+                } else {
+                    24.0
+                };
+                let safe = Rect::from_min_max(
+                    pos2(screen.left(), screen.top() + top),
+                    pos2(screen.right(), screen.bottom() - bottom),
+                );
+                ui.painter().text(
+                    screen.center(),
+                    Align2::CENTER_CENTER,
+                    "Hello world",
+                    egui::FontId::proportional(30.0),
+                    ui.visuals().strong_text_color(),
+                );
+                let progress = ui.ctx().animate_bool_with_time(
+                    Id::unique("orb-sidebar"),
+                    self.sidebar_open,
+                    0.18,
+                );
+                if self.sidebar_open || progress > 0.0 {
+                    self.sidebar(ui, screen, safe, progress);
+                } else {
+                    let open =
+                        Rect::from_min_size(safe.left_top() + vec2(16.0, 12.0), vec2(44.0, 44.0));
+                    if chevron(ui, open, true, "Open sidebar") {
+                        self.sidebar_open = true;
                     }
-                    match &self.update {
-                        Update::Idle => {
-                            ui.weak(format!("v{VERSION}"));
-                        }
-                        Update::Checking(_) => {
-                            ui.weak("Checking GitHub…");
-                        }
-                        Update::Current => {
-                            ui.weak(format!("You’re up to date · v{VERSION}"));
-                        }
-                        Update::Failed(message) => {
-                            ui.label(*message);
-                        }
-                        Update::Available { version, url } => {
-                            if ui.button(format!("Download v{version}")).clicked()
-                                && !matches!(self.open_update(url), Ok(true))
-                            {
-                                self.update = Update::Failed("Couldn’t open the APK download.");
-                            }
-                        }
-                    }
-                });
+                }
             });
-        });
     }
+}
+
+fn chevron(ui: &mut Ui, rect: Rect, points_right: bool, label: &str) -> bool {
+    let response = ui.interact(rect, ui.scope_id().with(label), Sense::click());
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, label));
+    let fill = if response.hovered() { 44 } else { 34 };
+    ui.painter().rect(
+        rect,
+        10.0,
+        Color32::from_gray(fill),
+        Stroke::new(1.0, Color32::from_gray(58)),
+        StrokeKind::Inside,
+    );
+    let direction = if points_right { 1.0 } else { -1.0 };
+    let center: Pos2 = rect.center();
+    let tip = center + vec2(3.0 * direction, 0.0);
+    let stroke = Stroke::new(1.8, Color32::from_gray(204));
+    ui.painter()
+        .line_segment([center + vec2(-3.0 * direction, -6.0), tip], stroke);
+    ui.painter()
+        .line_segment([tip, center + vec2(-3.0 * direction, 6.0)], stroke);
+    response.clicked()
 }
 
 #[unsafe(no_mangle)]
@@ -180,6 +321,8 @@ fn android_main(activity: AndroidApp) {
             Ok(Box::new(Orb {
                 activity,
                 update: Update::Idle,
+                sidebar_open: false,
+                search: String::new(),
             }))
         }),
     )
