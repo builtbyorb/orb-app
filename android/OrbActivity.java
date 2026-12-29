@@ -1,5 +1,6 @@
 package io.github.builtbyorb.orb;
 
+import android.app.Dialog;
 import android.app.NativeActivity;
 import android.app.PendingIntent;
 import android.content.BroadcastReceiver;
@@ -8,7 +9,8 @@ import android.content.ClipboardManager;
 import android.content.Context;
 import android.content.Intent;
 import android.content.pm.PackageInstaller;
-import android.graphics.PixelFormat;
+import android.graphics.Color;
+import android.graphics.drawable.ColorDrawable;
 import android.graphics.Rect;
 import android.net.ConnectivityManager;
 import android.net.LinkAddress;
@@ -25,6 +27,7 @@ import android.util.TypedValue;
 import android.view.Gravity;
 import android.view.MotionEvent;
 import android.view.View;
+import android.view.Window;
 import android.view.WindowInsets;
 import android.view.WindowManager;
 import android.view.inputmethod.EditorInfo;
@@ -48,8 +51,10 @@ public final class OrbActivity extends NativeActivity {
     private Runnable afterPermission;
     private boolean resumed;
     private volatile int visibleWindowBottom;
+    private volatile int composerTextHeight;
     private final AtomicReference<String> composerEdit = new AtomicReference<>();
     private EditText composer;
+    private Dialog composerWindow;
     private WindowManager.LayoutParams composerLayout;
     private String composerKey;
     private boolean updatingComposer;
@@ -167,6 +172,15 @@ public final class OrbActivity extends NativeActivity {
 
     private void createComposer() {
         composer = new EditText(this);
+        composerWindow = new Dialog(this, android.R.style.Theme_Material_NoActionBar) {
+            @Override
+            public void onBackPressed() {
+                OrbActivity.this.onBackPressed();
+            }
+        };
+        composerWindow.setCanceledOnTouchOutside(false);
+        composerWindow.setContentView(composer);
+        composerWindow.getWindow().setBackgroundDrawable(new ColorDrawable(Color.TRANSPARENT));
         composer.setId(View.generateViewId());
         composer.setSaveEnabled(false);
         composer.setBackground(null);
@@ -178,6 +192,17 @@ public final class OrbActivity extends NativeActivity {
         composer.setInputType(InputType.TYPE_CLASS_TEXT
                 | InputType.TYPE_TEXT_FLAG_MULTI_LINE | InputType.TYPE_TEXT_FLAG_CAP_SENTENCES);
         composer.setImeOptions(EditorInfo.IME_FLAG_NO_EXTRACT_UI | EditorInfo.IME_ACTION_NONE);
+        composer.getViewTreeObserver().addOnPreDrawListener(() -> {
+            if (composer != null && composer.getLayout() != null) {
+                int height = composer.getLayout().getHeight()
+                        + composer.getCompoundPaddingTop() + composer.getCompoundPaddingBottom();
+                if (composerTextHeight != height) {
+                    composerTextHeight = height;
+                    composerChanged();
+                }
+            }
+            return true;
+        });
         composer.addTextChangedListener(new TextWatcher() {
             @Override public void beforeTextChanged(CharSequence text, int start, int count, int after) {}
             @Override public void onTextChanged(CharSequence text, int start, int before, int count) {}
@@ -192,7 +217,7 @@ public final class OrbActivity extends NativeActivity {
             if (event.getActionMasked() == MotionEvent.ACTION_DOWN
                     && (composerLayout.flags & WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE) != 0) {
                 composerLayout.flags &= ~WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE;
-                getWindowManager().updateViewLayout(composer, composerLayout);
+                composerWindow.getWindow().setAttributes(composerLayout);
                 composer.requestFocus();
             }
             return false;
@@ -211,6 +236,10 @@ public final class OrbActivity extends NativeActivity {
 
     public String takeOrbComposerEdit() {
         return composerEdit.getAndSet(null);
+    }
+
+    public int orbComposerTextHeight() {
+        return composerTextHeight;
     }
 
     public void showOrbComposer(String key, String previous, String text,
@@ -236,23 +265,27 @@ public final class OrbActivity extends NativeActivity {
             if (Math.round(composer.getTextSize()) != fontSize) {
                 composer.setTextSize(TypedValue.COMPLEX_UNIT_PX, fontSize);
             }
-            // NativeActivity renders egui directly to its surface. A panel gives the
-            // editor its own surface while keeping it attached to Orb's window.
+            // NativeActivity renders egui directly to its surface. A separate application
+            // window gives the editor a visible surface and supports Android selection handles.
             composer.setAlpha(covered ? 0f : 1f);
             int touchFlag = WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE;
             if (composerLayout == null) {
-                composerLayout = new WindowManager.LayoutParams(width, height, x, y,
-                        WindowManager.LayoutParams.TYPE_APPLICATION_PANEL,
-                        WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN
-                                | WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL
-                                | WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE
-                                | (covered ? touchFlag : 0),
-                        PixelFormat.TRANSLUCENT);
+                Window window = composerWindow.getWindow();
+                composerLayout = window.getAttributes();
+                composerLayout.width = width;
+                composerLayout.height = height;
+                composerLayout.x = x;
+                composerLayout.y = y;
                 composerLayout.gravity = Gravity.TOP | Gravity.LEFT;
-                composerLayout.token = getWindow().getDecorView().getWindowToken();
+                composerLayout.flags &= ~WindowManager.LayoutParams.FLAG_DIM_BEHIND;
+                composerLayout.flags |= WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN
+                        | WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL
+                        | WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE
+                        | (covered ? touchFlag : 0);
                 composerLayout.softInputMode = WindowManager.LayoutParams.SOFT_INPUT_ADJUST_NOTHING;
                 composerLayout.setTitle("Orb composer");
-                getWindowManager().addView(composer, composerLayout);
+                window.setAttributes(composerLayout);
+                composerWindow.show();
             } else if (composerLayout.x != x || composerLayout.y != y
                     || composerLayout.width != width || composerLayout.height != height
                     || ((composerLayout.flags & touchFlag) != 0) != covered) {
@@ -261,7 +294,7 @@ public final class OrbActivity extends NativeActivity {
                 composerLayout.y = y;
                 composerLayout.width = width;
                 composerLayout.height = height;
-                getWindowManager().updateViewLayout(composer, composerLayout);
+                composerWindow.getWindow().setAttributes(composerLayout);
             }
         });
     }
@@ -284,10 +317,12 @@ public final class OrbActivity extends NativeActivity {
                 }
                 composer.clearFocus();
             }
-            getWindowManager().removeViewImmediate(composer);
+            composerWindow.dismiss();
+            composerWindow = null;
             composer = null;
             composerLayout = null;
             composerKey = null;
+            composerTextHeight = 0;
         });
     }
 

@@ -31,6 +31,7 @@ pub struct NativeComposer {
     shown: Option<(String, [i32; 5])>,
     text: String,
     covered: bool,
+    text_height: i32,
 }
 
 impl NativeComposer {
@@ -40,8 +41,16 @@ impl NativeComposer {
     ) -> jni::errors::Result<Option<(String, String)>> {
         let vm = unsafe { jni::JavaVM::from_raw(activity.vm_as_ptr().cast()) };
         let raw = activity.activity_as_ptr() as jni::sys::jobject;
-        let edit = vm.attach_current_thread(|env| {
+        let (edit, height) = vm.attach_current_thread(|env| {
             let activity = unsafe { env.as_cast_raw::<JObject>(&raw)? };
+            let height = env
+                .call_method(
+                    &activity,
+                    jni_str!("orbComposerTextHeight"),
+                    jni_sig!("()I"),
+                    &[],
+                )?
+                .i()?;
             let value = env
                 .call_method(
                     activity,
@@ -51,19 +60,29 @@ impl NativeComposer {
                 )?
                 .l()?;
             if value.is_null() {
-                return Ok::<_, jni::errors::Error>(None);
+                return Ok::<_, jni::errors::Error>((None, height));
             }
             let payload = env.cast_local::<JString>(value)?.try_to_string(env)?;
-            Ok(payload
+            let edit = payload
                 .split_once('\n')
-                .map(|(key, text)| (key.to_owned(), text.to_owned())))
+                .map(|(key, text)| (key.to_owned(), text.to_owned()));
+            Ok((edit, height))
         })?;
+        self.text_height = height;
         if let Some((key, text)) = &edit
             && self.shown.as_ref().is_some_and(|(shown, _)| shown == key)
         {
             self.text.clone_from(text);
         }
         Ok(edit)
+    }
+
+    pub fn text_height(&self, key: &str, pixels_per_point: f32) -> f32 {
+        if self.shown.as_ref().is_some_and(|(shown, _)| shown == key) {
+            self.text_height as f32 / pixels_per_point
+        } else {
+            0.0
+        }
     }
 
     pub fn show(

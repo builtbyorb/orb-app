@@ -734,7 +734,9 @@ impl Projects {
         }
         if let Some(chat) = &mut self.chat {
             let online = hosts.iter().any(|(id, _)| id == &chat.selected.host);
-            let draft = self.saved.drafts.entry(chat.selected.key()).or_default();
+            let key = chat.selected.key();
+            let text_height = self.composer.text_height(&key, ui.ctx().pixels_per_point());
+            let draft = self.saved.drafts.entry(key).or_default();
             let before = draft.clone();
             let width = (safe.width() * 0.32).clamp(82.0, 142.0);
             let selector = Rect::from_min_size(
@@ -752,7 +754,16 @@ impl Projects {
                 UiBuilder::new()
                     .max_rect(body)
                     .layout(Layout::top_down(Align::Min)),
-                |ui| chat_view(ui, chat, draft, self.save_error, &mut self.composer_rect),
+                |ui| {
+                    chat_view(
+                        ui,
+                        chat,
+                        draft,
+                        self.save_error,
+                        text_height,
+                        &mut self.composer_rect,
+                    )
+                },
             );
             if let (Some(popup), Some((editor, covered))) =
                 (selector_popup, &mut self.composer_rect)
@@ -1152,12 +1163,14 @@ fn chat_view(
     chat: &mut Chat,
     draft: &mut Draft,
     save_error: bool,
+    text_height: f32,
     composer_rect: &mut Option<(Rect, bool)>,
 ) {
     let bounds = ui.max_rect();
     let (status, detail, busy) = chat_status(chat);
     let bar = bounds.shrink2(vec2(12.0, 0.0));
-    let editor_height = if bounds.height() < 250.0 { 27.0 } else { 39.0 };
+    let editor_height =
+        (text_height + 2.0).clamp(27.0, (bounds.height() * 0.32).clamp(27.0, 112.0));
     let toolbar_height = 40.0;
     let show_turn_actions = chat.running || !chat.queue.is_empty();
     let bottom = bounds.bottom() - 6.0;
