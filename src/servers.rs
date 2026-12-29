@@ -1,4 +1,4 @@
-use crate::ssh_identity;
+use crate::{save_json, ssh_identity};
 use eframe::egui::{
     self, Align, Align2, Button, Color32, Direction, FontId, Frame, Label, Layout, Margin, Rect,
     RichText, Sense, Stroke, StrokeKind, TextEdit, Ui, UiBuilder, vec2,
@@ -8,7 +8,6 @@ use std::{
     collections::{BTreeMap, VecDeque},
     ffi::{CString, c_char, c_int},
     fs, io,
-    io::Write,
     path::{Path, PathBuf},
     time::Duration,
 };
@@ -35,13 +34,15 @@ unsafe extern "C" {
     fn OrbSSHStatus(id: *const c_char, buffer: *mut c_char, length: c_int) -> c_int;
     fn OrbSSHTrust(id: *const c_char, fingerprint: *const c_char);
     fn OrbSSHCancel(id: *const c_char);
+    fn OrbDesktopAction(id: *const c_char, action: *const c_char) -> c_int;
 }
 
-#[derive(Clone, Debug, Deserialize)]
-struct Peer {
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(super) struct Peer {
     id: String,
     name: String,
     ip: String,
+    #[serde(default, skip_serializing)]
     online: bool,
 }
 
@@ -66,6 +67,14 @@ enum Screen {
     Session(Peer),
 }
 
+#[derive(PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum SavedScreen {
+    List,
+    Configure(Peer),
+    Session(Peer),
+}
+
 enum Action {
     Configure(Peer),
     Connect(Peer),
@@ -87,6 +96,16 @@ struct Status {
     message: String,
     vitals: Option<Vitals>,
     vitals_unavailable: bool,
+    desktop: Option<DesktopStatus>,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default)]
+struct DesktopStatus {
+    state: String,
+    version: String,
+    message: String,
+    ready: bool,
 }
 
 struct Session {
@@ -129,6 +148,26 @@ impl Servers {
         }
     }
 
+    pub(super) fn saved_screen(&self) -> SavedScreen {
+        let saved_peer = |peer: &Peer| Peer {
+            online: false,
+            ..peer.clone()
+        };
+        match &self.screen {
+            Screen::List => SavedScreen::List,
+            Screen::Configure(form) => SavedScreen::Configure(saved_peer(&form.peer)),
+            Screen::Session(peer) => SavedScreen::Session(saved_peer(peer)),
+        }
+    }
+
+    pub(super) fn restore_screen(&mut self, screen: &SavedScreen) {
+        match screen {
+            SavedScreen::List => self.screen = Screen::List,
+            SavedScreen::Configure(peer) => self.configure(peer.clone()),
+            SavedScreen::Session(peer) => self.screen = Screen::Session(peer.clone()),
+        }
+    }
+
     pub fn title(&self) -> &'static str {
         match self.screen {
             Screen::List => "Server",
@@ -145,9 +184,13 @@ impl Servers {
         }
     }
 
-    pub fn back(&mut self) -> bool {
+    pub fn is_nested(&self) -> bool {
+        self.displayed_peer().is_some()
+    }
+
+    pub fn back(&mut self) {
         let Some(id) = self.displayed_peer().map(str::to_owned) else {
-            return true;
+            return;
         };
         if self
             .sessions
@@ -158,7 +201,6 @@ impl Servers {
         }
         self.feedback = None;
         self.screen = Screen::List;
-        false
     }
 
     fn cancel(&mut self, id: &str) {
@@ -327,10 +369,7 @@ impl Servers {
         let mut action = None;
         match &mut self.screen {
             Screen::List => {
-                let peers =
-                    native_json::<Option<Vec<Peer>>>(|buf, size| unsafe { OrbPeers(buf, size) })
-                        .flatten()
-                        .unwrap_or_default();
+                let peers = known_peers();
                 let mut connected = self
                     .sessions
                     .values()
@@ -368,6 +407,7 @@ impl Servers {
                 }
             }
             Screen::Configure(form) => {
+                refresh_peer(ui, &mut form.peer);
                 device_header(ui, &form.peer, false);
                 ui.add_space(14.0);
                 let enabled = !self.sessions.contains_key(&form.peer.id);
@@ -418,10 +458,11 @@ impl Servers {
                 });
             }
             Screen::Session(peer) => {
-                let connected = self
-                    .sessions
-                    .get(&peer.id)
-                    .filter(|session| session.status.state == "connected");
+                let session = self.sessions.get(&peer.id);
+                let connected = session.filter(|session| session.status.state == "connected");
+                if session.is_none() {
+                    refresh_peer(ui, peer);
+                }
                 device_header(ui, peer, connected.is_some());
                 if let Some(session) = connected {
                     ui.add_space(8.0);
@@ -431,7 +472,32 @@ impl Servers {
                     ui.add_space(8.0);
                     ui.separator();
                     ui.add_space(6.0);
+                    show_desktop(ui, &peer.id, session.status.desktop.as_ref());
+                    ui.add_space(8.0);
+                    ui.separator();
+                    ui.add_space(6.0);
                     show_vitals(ui, &session.status, &session.history);
+                } else if session.is_none() {
+                    ui.add_space(8.0);
+                    ui.colored_label(
+                        MUTED,
+                        if !tailnet_connected {
+                            "Connect to Tailscale in Settings to reconnect."
+                        } else if !peer.online {
+                            "This server is currently unavailable."
+                        } else {
+                            "SSH is disconnected."
+                        },
+                    );
+                    if action_button(
+                        ui,
+                        120.0,
+                        "Reconnect",
+                        true,
+                        tailnet_connected && peer.online,
+                    ) {
+                        action = Some(Action::Connect(peer.clone()));
+                    }
                 }
             }
         }
@@ -473,7 +539,9 @@ impl Servers {
                         self.feedback = Some("SSH connection canceled.".into());
                     }
                 }
-                "verify" => self.verify(ui, &id, session.status.fingerprint.clone()),
+                "verify" if ui.is_enabled() => {
+                    self.verify(ui, &id, session.status.fingerprint.clone());
+                }
                 _ => {}
             }
         }
@@ -515,6 +583,23 @@ impl Servers {
     }
 }
 
+fn refresh_peer(ui: &Ui, peer: &mut Peer) {
+    ui.ctx().request_repaint_after(Duration::from_secs(2));
+    peer.online = false;
+    if let Some(current) = known_peers()
+        .into_iter()
+        .find(|current| current.id == peer.id)
+    {
+        *peer = current;
+    }
+}
+
+fn known_peers() -> Vec<Peer> {
+    native_json::<Option<Vec<Peer>>>(|buf, size| unsafe { OrbPeers(buf, size) })
+        .flatten()
+        .unwrap_or_default()
+}
+
 fn native_json<T: DeserializeOwned>(read: impl Fn(*mut c_char, c_int) -> c_int) -> Option<T> {
     let mut buf = vec![0u8; 4096];
     loop {
@@ -538,12 +623,7 @@ fn load_profiles(root: &Path) -> io::Result<BTreeMap<String, Profile>> {
 }
 
 fn save_profiles(root: &Path, profiles: &BTreeMap<String, Profile>) -> io::Result<()> {
-    let mut staged = tempfile::NamedTempFile::new_in(root)?;
-    serde_json::to_writer(&mut staged, profiles)?;
-    staged.flush()?;
-    staged.as_file().sync_all()?;
-    staged.persist(root.join("ssh-profiles.json"))?;
-    Ok(())
+    save_json(&root.join("ssh-profiles.json"), profiles)
 }
 
 fn field(ui: &mut Ui, label: &str, value: &mut String, hint: &str, secret: bool) {
@@ -740,6 +820,59 @@ impl History {
                 series.push_back(value);
             }
         }
+    }
+}
+
+fn show_desktop(ui: &mut Ui, peer: &str, status: Option<&DesktopStatus>) {
+    ui.label(RichText::new("Orb Desktop").size(18.0).strong());
+    let request = |action| {
+        if let (Ok(peer), Ok(action)) = (CString::new(peer), CString::new(action)) {
+            unsafe { OrbDesktopAction(peer.as_ptr(), action.as_ptr()) };
+        }
+    };
+    let Some(status) = status else {
+        ui.colored_label(MUTED, "Checking Orb Desktop…");
+        if ui.is_enabled() {
+            request("check");
+        }
+        return;
+    };
+    let (label, action) = match status.state.as_str() {
+        "missing" => ("Install Orb Desktop", "install"),
+        "installed" => {
+            ui.colored_label(
+                MUTED,
+                format!(
+                    "v{} · {}",
+                    status.version,
+                    if status.ready {
+                        "Ready"
+                    } else {
+                        "Service unavailable"
+                    }
+                ),
+            );
+            ("Update Orb Desktop", "update")
+        }
+        "installing" | "updating" | "checking" => {
+            ui.spinner();
+            ui.colored_label(
+                MUTED,
+                match status.state.as_str() {
+                    "installing" => "Installing Orb Desktop…",
+                    "updating" => "Checking for an update and applying it if available…",
+                    _ => "Checking Orb Desktop…",
+                },
+            );
+            return;
+        }
+        _ => ("Check again", "check"),
+    };
+    if !status.message.is_empty() {
+        ui.colored_label(MUTED, &status.message);
+    }
+    if action_button(ui, ui.available_width(), label, true, true) {
+        request(action);
     }
 }
 

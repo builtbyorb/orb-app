@@ -5,6 +5,7 @@ import (
 	"crypto/ed25519"
 	"crypto/rand"
 	"encoding/pem"
+	"fmt"
 	"io"
 	"net"
 	"os"
@@ -81,6 +82,8 @@ func TestSSHSetupAndHostVerification(t *testing.T) {
 	defer cancel()
 	dial := (&net.Dialer{}).DialContext
 	fingerprint := ssh.FingerprintSHA256(hostKey.PublicKey())
+	desktopActions := make(chan string)
+	desktopReports := make(chan desktopUpdate, 3)
 	start := func(install bool, pinned string) (<-chan sshUpdate, chan string, context.CancelFunc) {
 		job, stop := context.WithCancel(ctx)
 		reports := make(chan sshUpdate, 12)
@@ -92,6 +95,7 @@ func TestSSHSetupAndHostVerification(t *testing.T) {
 		go runSSH(job, dial, sshRequest{
 			address: listener.Addr().String(), user: "fixture",
 			identity: identityPath, pinned: pinned, password: password, install: install,
+			desktop: desktopActions, reportDesktop: func(update desktopUpdate) { desktopReports <- update },
 		}, trust, func(update sshUpdate) { reports <- update })
 		return reports, trust, stop
 	}
@@ -144,7 +148,26 @@ func TestSSHSetupAndHostVerification(t *testing.T) {
 			t.Fatal("timed out waiting for SSH vitals")
 		}
 	}
+	checkDesktop := func(action, version string) {
+		t.Helper()
+		select {
+		case desktopActions <- action:
+		case <-ctx.Done():
+			t.Fatal("timed out requesting Orb Desktop operation")
+		}
+		select {
+		case result := <-desktopReports:
+			if result.Version != version || (version != "" && !result.Ready) {
+				t.Fatalf("unexpected Orb Desktop %s result: %+v", action, result)
+			}
+		case <-ctx.Done():
+			t.Fatal("timed out waiting for Orb Desktop operation")
+		}
+	}
 	checkVitals(first)
+	checkDesktop("check", "")
+	checkDesktop("install", "0.1.0")
+	checkDesktop("update", "0.1.1")
 	second, _, stopSecond := start(false, fingerprint)
 	defer stopSecond()
 	waitFor(second, "connected")
@@ -197,11 +220,38 @@ func serveFixture(conn net.Conn, config *ssh.ServerConfig, home string) {
 			}
 			var payload struct{ Command string }
 			if ssh.Unmarshal(req.Payload, &payload) != nil ||
-				(payload.Command != installKey && payload.Command != readVitals) {
+				(payload.Command != installKey && payload.Command != readVitals &&
+					payload.Command != desktopStatusCommand && payload.Command != desktopInstallCommand &&
+					payload.Command != desktopUpdateCommand) {
 				_ = req.Reply(false, nil)
 				continue
 			}
 			_ = req.Reply(true, nil)
+			if payload.Command == desktopStatusCommand || payload.Command == desktopInstallCommand || payload.Command == desktopUpdateCommand {
+				file := filepath.Join(home, "desktop-version")
+				var code uint32
+				switch payload.Command {
+				case desktopStatusCommand:
+					version, err := os.ReadFile(file)
+					if err == nil {
+						_, _ = fmt.Fprintf(stream, `{"version":%q,"ready":true}`, version)
+					} else {
+						_, _ = io.WriteString(stream, `{"state":"missing"}`)
+					}
+				case desktopInstallCommand:
+					input, err := io.ReadAll(stream)
+					if err != nil || string(input) != desktopInstaller || os.WriteFile(file, []byte("0.1.0"), 0600) != nil {
+						code = 1
+					}
+				case desktopUpdateCommand:
+					if os.WriteFile(file, []byte("0.1.1"), 0600) != nil {
+						code = 1
+					}
+				}
+				_, _ = stream.SendRequest("exit-status", false, ssh.Marshal(struct{ Code uint32 }{code}))
+				_ = stream.Close()
+				break
+			}
 			if payload.Command == readVitals {
 				_, _ = io.WriteString(stream, "cpu 160 80\nram 6291456 16777216\ndisk 1000 8192\nuptime 15942\ngpu 18 54\nnet eth0 2048 4096\n")
 				_, _ = stream.SendRequest("exit-status", false, ssh.Marshal(struct{ Code uint32 }{0}))

@@ -79,9 +79,11 @@ func OrbPeers(buf *C.char, size C.int) C.int {
 }
 
 type sshJob struct {
-	cancel context.CancelFunc
-	trust  chan string
-	state  sshUpdate
+	cancel       context.CancelFunc
+	trust        chan string
+	state        sshUpdate
+	desktop      chan string
+	desktopState desktopUpdate
 }
 
 var (
@@ -120,13 +122,22 @@ func OrbSSHStart(id, user, identity, pinned *C.char, port C.int, password *C.cha
 	ctx, cancel := context.WithCancel(parent)
 	job := &sshJob{
 		cancel: cancel, trust: make(chan string, 1),
-		state: sshUpdate{State: "working", Message: "Connecting through Tailscale…"},
+		desktop: make(chan string, 1),
+		state:   sshUpdate{State: "working", Message: "Connecting through Tailscale…"},
 	}
 	sshJobs[peerID] = job
 	req := sshRequest{
 		address: net.JoinHostPort(ip, strconv.Itoa(int(port))), user: username,
 		identity: C.GoString(identity), pinned: C.GoString(pinned),
 		password: C.GoBytes(unsafe.Pointer(password), length), install: install != 0,
+	}
+	req.desktop = job.desktop
+	req.reportDesktop = func(result desktopUpdate) {
+		sshMu.Lock()
+		defer sshMu.Unlock()
+		if sshJobs[peerID] == job && ctx.Err() == nil {
+			job.desktopState = result
+		}
 	}
 	go func() {
 		defer cancel()
@@ -154,6 +165,10 @@ func OrbSSHStatus(id, buf *C.char, size C.int) C.int {
 	state := sshUpdate{State: "idle"}
 	if job := sshJobs[C.GoString(id)]; job != nil {
 		state = job.state
+		if job.desktopState.State != "" {
+			desktop := job.desktopState
+			state.Desktop = &desktop
+		}
 	}
 	sshMu.Unlock()
 	return copyJSON(state, buf, size)
@@ -181,5 +196,38 @@ func OrbSSHCancel(id *C.char) {
 	if job := sshJobs[peerID]; job != nil {
 		delete(sshJobs, peerID)
 		job.cancel()
+	}
+}
+
+//export OrbDesktopAction
+func OrbDesktopAction(id, action *C.char) C.int {
+	sshMu.Lock()
+	defer sshMu.Unlock()
+	job := sshJobs[C.GoString(id)]
+	if job == nil || job.state.State != "connected" {
+		return 0
+	}
+	switch job.desktopState.State {
+	case "checking", "installing", "updating":
+		return 0
+	}
+	var state string
+	switch C.GoString(action) {
+	case "check":
+		state = "checking"
+	case "install":
+		state = "installing"
+	case "update":
+		state = "updating"
+	default:
+		return 0
+	}
+	select {
+	case job.desktop <- C.GoString(action):
+		job.desktopState.State = state
+		job.desktopState.Message = ""
+		return 1
+	default:
+		return 0
 	}
 }

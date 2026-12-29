@@ -14,17 +14,20 @@ import (
 type sshDial func(context.Context, string, string) (net.Conn, error)
 
 type sshUpdate struct {
-	State             string  `json:"state"`
-	Fingerprint       string  `json:"fingerprint,omitempty"`
-	Message           string  `json:"message,omitempty"`
-	Vitals            *vitals `json:"vitals,omitempty"`
-	VitalsUnavailable bool    `json:"vitals_unavailable,omitempty"`
+	State             string         `json:"state"`
+	Fingerprint       string         `json:"fingerprint,omitempty"`
+	Message           string         `json:"message,omitempty"`
+	Vitals            *vitals        `json:"vitals,omitempty"`
+	VitalsUnavailable bool           `json:"vitals_unavailable,omitempty"`
+	Desktop           *desktopUpdate `json:"desktop,omitempty"`
 }
 
 type sshRequest struct {
 	address, user, identity, pinned string
 	password                        []byte
 	install                         bool
+	desktop                         <-chan string
+	reportDesktop                   func(desktopUpdate)
 }
 
 // Only public-key material is delivered to this command, through stdin.
@@ -152,6 +155,11 @@ func runSSH(ctx context.Context, dial sshDial, req sshRequest, trust <-chan stri
 		case <-ended:
 			report(sshUpdate{State: "error", Message: "The SSH connection closed."})
 			return
+		case action := <-req.desktop:
+			_ = transport.SetDeadline(time.Now().Add(3 * time.Minute))
+			result := runDesktopOperation(client, action)
+			_ = transport.SetDeadline(time.Now().Add(45 * time.Second))
+			req.reportDesktop(result)
 		case <-sample.C:
 			update := sshUpdate{State: "connected", Fingerprint: fingerprint}
 			_ = transport.SetDeadline(time.Now().Add(8 * time.Second))

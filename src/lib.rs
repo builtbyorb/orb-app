@@ -14,8 +14,14 @@ use jni::{
     objects::{JObject, JString},
 };
 use semver::Version;
-use serde::Deserialize;
-use std::{io::Read, sync::mpsc, time::Duration};
+use serde::{Deserialize, Serialize};
+use std::{
+    fs,
+    io::{self, Read, Write},
+    path::{Path, PathBuf},
+    sync::mpsc,
+    time::Duration,
+};
 use winit::platform::android::activity::AndroidApp;
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -108,12 +114,38 @@ fn check_update() -> Update {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Page {
+    Home,
+    Server,
+    Settings,
+}
+
+#[derive(Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum SavedPage {
+    #[default]
+    Home,
+    Server(servers::SavedScreen),
+    Settings,
+}
+
+fn save_json(path: &Path, data: &impl Serialize) -> io::Result<()> {
+    let mut staged = tempfile::NamedTempFile::new_in(path.parent().unwrap_or(Path::new(".")))?;
+    serde_json::to_writer(&mut staged, data)?;
+    staged.flush()?;
+    staged.as_file().sync_all()?;
+    staged.persist(path)?;
+    Ok(())
+}
+
 struct Orb {
     activity: AndroidApp,
     update: Update,
     sidebar_open: bool,
-    settings_open: bool,
-    servers_open: bool,
+    page: Page,
+    page_path: Option<PathBuf>,
+    last_page: SavedPage,
     servers: servers::Servers,
     tailnet: tailnet::Tailnet,
     ssh_key: ssh_key_card::SshKeyCard,
@@ -121,6 +153,22 @@ struct Orb {
 }
 
 impl Orb {
+    fn remember_page(&mut self) {
+        let current = match self.page {
+            Page::Home => SavedPage::Home,
+            Page::Server => SavedPage::Server(self.servers.saved_screen()),
+            Page::Settings => SavedPage::Settings,
+        };
+        if current != self.last_page {
+            if let Some(path) = &self.page_path
+                && let Err(error) = save_json(path, &current)
+            {
+                eprintln!("Orb could not save the current page: {error}");
+            }
+            self.last_page = current;
+        }
+    }
+
     fn start_update(&self, url: &str, sha256: &str, size: i64) -> jni::errors::Result<()> {
         // AndroidApp owns these borrowed JNI references while Orb is running.
         let vm = unsafe { jni::JavaVM::from_raw(self.activity.vm_as_ptr().cast()) };
@@ -170,8 +218,8 @@ impl Orb {
         })
     }
 
-    fn secondary_page(&mut self, ui: &mut Ui, screen: Rect, safe: Rect) {
-        let title = if self.servers_open {
+    fn secondary_page(&mut self, ui: &mut Ui, screen: Rect, safe: Rect, drawer_visible: bool) {
+        let title = if self.page == Page::Server {
             self.servers.title()
         } else {
             "Settings"
@@ -194,29 +242,35 @@ impl Orb {
             egui::FontId::proportional(18.0),
             ui.visuals().strong_text_color(),
         );
-        let back = Rect::from_center_size(
+        let nested = self.page == Page::Server && self.servers.is_nested();
+        let leading = Rect::from_center_size(
             pos2(header.left() + 34.0, header.center().y),
             vec2(44.0, 44.0),
         );
-        let response = ui.interact(back, ui.scope_id().with("back-to-sidebar"), Sense::click());
-        response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, "Back"));
-        ui.painter().circle_filled(
-            back.center(),
-            18.0,
-            Color32::from_gray(if response.hovered() { 44 } else { 32 }),
-        );
-        paint_chevron(ui, back.center(), false, Color32::from_gray(204));
-        if response.clicked()
-            || ui.input_mut(|input| {
+        let menu = if nested {
+            Rect::from_center_size(
+                pos2(header.right() - 34.0, header.center().y),
+                leading.size(),
+            )
+        } else {
+            leading
+        };
+        if sidebar_trigger(ui, menu, drawer_visible) {
+            self.sidebar_open = true;
+            return;
+        }
+        let back_key = !drawer_visible
+            && ui.input_mut(|input| {
                 input.consume_key(Modifiers::NONE, Key::Escape)
                     || input.consume_key(Modifiers::NONE, Key::BrowserBack)
-            })
-        {
-            if !self.servers_open || self.servers.back() {
-                self.settings_open = false;
-                self.servers_open = false;
-                self.sidebar_open = true;
+            });
+        if nested {
+            if chevron(ui, leading, false, "Back", false) || back_key {
+                self.servers.back();
+                return;
             }
+        } else if back_key {
+            self.sidebar_open = true;
             return;
         }
 
@@ -233,7 +287,7 @@ impl Orb {
                     .id_salt(title)
                     .auto_shrink([false, true])
                     .show(ui, |ui| {
-                        if self.servers_open {
+                        if self.page == Page::Server {
                             self.servers.show(ui, self.tailnet.connected());
                             return;
                         }
@@ -333,11 +387,28 @@ impl Orb {
         {
             ui.memory_mut(|memory| memory.surrender_focus(search_id));
             self.sidebar_open = false;
-            self.servers_open = true;
+            self.page = Page::Server;
         }
 
+        let home_row = Rect::from_min_size(server_row.left_bottom(), vec2(row.width(), 44.0));
+        if self.page != Page::Home
+            && ui
+                .scope_builder(UiBuilder::new().max_rect(home_row), |ui| {
+                    sidebar_item(ui, "Home")
+                })
+                .inner
+        {
+            ui.memory_mut(|memory| memory.surrender_focus(search_id));
+            self.sidebar_open = false;
+            self.page = Page::Home;
+        }
+        let last_row = if self.page == Page::Home {
+            server_row
+        } else {
+            home_row
+        };
         let footer = Rect::from_min_max(
-            pos2(row.left(), server_row.bottom() + 8.0),
+            pos2(row.left(), last_row.bottom() + 8.0),
             pos2(row.right(), safe.bottom() - 16.0),
         );
         if footer.height() < 92.0 {
@@ -347,11 +418,11 @@ impl Orb {
             UiBuilder::new()
                 .max_rect(footer)
                 .layout(Layout::bottom_up(Align::Min)),
-            |ui| self.sidebar_footer(ui),
+            |ui| self.sidebar_footer(ui, search_id),
         );
     }
 
-    fn sidebar_footer(&mut self, ui: &mut Ui) {
+    fn sidebar_footer(&mut self, ui: &mut Ui, search_id: Id) {
         let (label, enabled) = match &self.update {
             Update::Checking(_) => ("Checking…", false),
             Update::Installing(_) => ("Updating…", false),
@@ -401,8 +472,9 @@ impl Orb {
         ui.separator();
         if ui.available_height() >= 44.0 {
             if sidebar_item(ui, "Settings") {
+                ui.memory_mut(|memory| memory.surrender_focus(search_id));
                 self.sidebar_open = false;
-                self.settings_open = true;
+                self.page = Page::Settings;
             }
         }
     }
@@ -432,6 +504,17 @@ fn sidebar_item(ui: &mut Ui, label: &str) -> bool {
             ui.painter()
                 .circle_filled(tray.right_center() - vec2(4.0, 0.0), 1.1, tint);
         }
+    } else if label == "Home" {
+        ui.painter().add(egui::Shape::closed_line(
+            vec![
+                center + vec2(-8.0, -1.0),
+                center + vec2(0.0, -8.0),
+                center + vec2(8.0, -1.0),
+                center + vec2(8.0, 8.0),
+                center + vec2(-8.0, 8.0),
+            ],
+            stroke,
+        ));
     } else {
         let mut outline = Vec::with_capacity(32);
         for tooth in 0..8 {
@@ -484,11 +567,8 @@ impl eframe::App for Orb {
             };
         }
 
-        self.tailnet.poll(
-            ui.ctx(),
-            &self.activity,
-            self.settings_open || self.servers_open,
-        );
+        self.tailnet
+            .poll(ui.ctx(), &self.activity, self.page != Page::Home);
 
         egui::CentralPanel::default()
             .frame(Frame::central_panel(ui.style()).inner_margin(0))
@@ -508,33 +588,47 @@ impl eframe::App for Orb {
                     pos2(screen.left(), screen.top() + top),
                     pos2(screen.right(), screen.bottom() - bottom),
                 );
-                if self.settings_open || self.servers_open {
-                    self.secondary_page(ui, screen, safe);
-                    return;
-                }
-                ui.painter().text(
-                    screen.center(),
-                    Align2::CENTER_CENTER,
-                    "Hello world",
-                    egui::FontId::proportional(30.0),
-                    ui.visuals().strong_text_color(),
-                );
                 let progress = ui.ctx().animate_bool_with_time(
                     Id::unique("orb-sidebar"),
                     self.sidebar_open,
                     0.18,
                 );
-                if self.sidebar_open || progress > 0.0 {
-                    self.sidebar(ui, screen, safe, progress);
+                let drawer_visible = self.sidebar_open || progress > 0.0;
+                let body = if drawer_visible {
+                    UiBuilder::new().disabled()
                 } else {
-                    let open =
-                        Rect::from_min_size(safe.left_top() + vec2(16.0, 12.0), vec2(44.0, 44.0));
-                    if chevron(ui, open, true, "Open sidebar", false) {
-                        self.sidebar_open = true;
+                    UiBuilder::new()
+                };
+                ui.scope_builder(body, |ui| {
+                    if self.page != Page::Home {
+                        self.secondary_page(ui, screen, safe, drawer_visible);
+                    } else {
+                        ui.painter().text(
+                            screen.center(),
+                            Align2::CENTER_CENTER,
+                            "Hello world",
+                            egui::FontId::proportional(30.0),
+                            ui.visuals().strong_text_color(),
+                        );
+                        let open = Rect::from_min_size(
+                            safe.left_top() + vec2(16.0, 12.0),
+                            vec2(44.0, 44.0),
+                        );
+                        if sidebar_trigger(ui, open, drawer_visible) {
+                            self.sidebar_open = true;
+                        }
                     }
+                });
+                if drawer_visible {
+                    self.sidebar(ui, screen, safe, progress);
                 }
             });
+        self.remember_page();
     }
+}
+
+fn sidebar_trigger(ui: &mut Ui, rect: Rect, drawer_visible: bool) -> bool {
+    !drawer_visible && chevron(ui, rect, true, "Open sidebar", false)
 }
 
 fn chevron(ui: &mut Ui, rect: Rect, points_right: bool, label: &str, active: bool) -> bool {
@@ -591,15 +685,33 @@ fn android_main(activity: AndroidApp) {
         options,
         Box::new(move |context| {
             context.egui_ctx.set_theme(egui::ThemePreference::Dark);
+            let page_path = activity
+                .internal_data_path()
+                .map(|root| root.join("last-page.json"));
+            let last_page: SavedPage = page_path
+                .as_ref()
+                .and_then(|path| fs::read(path).ok())
+                .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+                .unwrap_or_default();
+            let mut servers = servers::Servers::new(&activity);
+            let page = match &last_page {
+                SavedPage::Home => Page::Home,
+                SavedPage::Server(screen) => {
+                    servers.restore_screen(screen);
+                    Page::Server
+                }
+                SavedPage::Settings => Page::Settings,
+            };
             Ok(Box::new(Orb {
                 tailnet: tailnet::Tailnet::new(&activity),
                 ssh_key: ssh_key_card::SshKeyCard::new(&activity),
-                servers: servers::Servers::new(&activity),
+                servers,
                 activity,
                 update: Update::Idle,
                 sidebar_open: false,
-                settings_open: false,
-                servers_open: false,
+                page,
+                page_path,
+                last_page,
                 search: String::new(),
             }))
         }),
