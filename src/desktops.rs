@@ -1,6 +1,6 @@
 use eframe::egui::{
-    self, Align, Align2, Button, Color32, Context, Frame, Key, Layout, Margin, Rect, RichText,
-    Sense, Stroke, TextureHandle, TextureOptions, Ui, UiBuilder, Vec2, pos2, vec2,
+    self, Align, Align2, Button, Color32, Context, Key, Layout, Rect, RichText, Sense, Stroke,
+    TextureHandle, TextureOptions, Ui, UiBuilder, Vec2, pos2, vec2,
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -71,6 +71,8 @@ impl Desktops {
             ui.label("Connect to a server over SSH to manage its desktops.");
             return ui.button("Open Servers").clicked();
         }
+        let width = ui.available_width();
+        ui.set_width(width);
         // Keep the list responsive as remembered SSH sessions reconnect.
         ui.ctx().request_repaint_after(Duration::from_millis(400));
         self.hosts_seen
@@ -93,80 +95,8 @@ impl Desktops {
             }
             let busy =
                 status.state == "working" || status.state == "idle" || status.state.is_empty();
-            let (header, _) =
-                ui.allocate_exact_size(vec2(ui.available_width(), 44.0), Sense::hover());
-            let create = Rect::from_min_size(
-                pos2(header.right() - 103.0, header.top() + 2.0),
-                vec2(103.0, 40.0),
-            );
-            let refresh =
-                Rect::from_min_size(pos2(create.left() - 36.0, create.top()), vec2(30.0, 40.0));
-            let name_rect =
-                Rect::from_min_max(header.min, pos2(refresh.left() - 6.0, header.bottom()));
-            ui.put(
-                name_rect,
-                egui::Label::new(RichText::new(name).size(16.0).strong()).truncate(),
-            )
-            .on_hover_text(name);
-            let create_ui = UiBuilder::new().max_rect(create);
-            let create_ui = if status.state == "ready" {
-                create_ui
-            } else {
-                create_ui.disabled()
-            };
-            if ui
-                .scope_builder(create_ui, |ui| {
-                    ui.put(
-                        create,
-                        Button::new(RichText::new("+ New desktop").size(12.0)),
-                    )
-                    .clicked()
-                })
-                .inner
-            {
+            if host_header(ui, width, host, name, busy, status.state == "ready") {
                 self.form = Some((host.clone(), String::new()));
-            }
-            let refresh_ui = UiBuilder::new().max_rect(refresh);
-            let refresh_ui = if busy {
-                refresh_ui.disabled()
-            } else {
-                refresh_ui
-            };
-            let response = ui
-                .scope_builder(refresh_ui, |ui| {
-                    ui.interact(refresh, ui.scope_id().with(host), Sense::click())
-                })
-                .inner;
-            response.widget_info(|| {
-                egui::WidgetInfo::labeled(egui::Role::Button, !busy, "Refresh desktops")
-            });
-            if response.hovered() {
-                ui.painter()
-                    .rect_filled(refresh, 6.0, Color32::from_gray(42));
-            }
-            let center = refresh.center();
-            let stroke = Stroke::new(
-                1.4,
-                if busy {
-                    ui.visuals().weak_text_color()
-                } else {
-                    ui.visuals().text_color()
-                },
-            );
-            let arc = (0..15)
-                .map(|step| {
-                    let angle = 0.42 + step as f32 * 5.1 / 14.0;
-                    center + vec2(angle.cos(), angle.sin()) * 6.0
-                })
-                .collect::<Vec<_>>();
-            let tip = *arc.last().unwrap();
-            ui.painter().add(egui::Shape::line(arc, stroke));
-            ui.painter()
-                .line_segment([tip, tip - vec2(4.0, 0.0)], stroke);
-            ui.painter()
-                .line_segment([tip, tip - vec2(0.0, 4.0)], stroke);
-            if response.clicked() {
-                request(host, &json!({"op":"list"}));
             }
             if let Some((id, text)) = &mut self.form
                 && id == host
@@ -207,66 +137,162 @@ impl Desktops {
             }
             for desktop in status.items {
                 let running = desktop.state == "running";
-                Frame::NONE
-                    .fill(Color32::from_rgb(22, 22, 27))
-                    .stroke(Stroke::new(1.0, Color32::from_gray(49)))
-                    .corner_radius(10.0)
-                    .inner_margin(Margin::same(10))
-                    .show(ui, |ui| {
-                        ui.horizontal(|ui| {
-                            let (icon, _) =
-                                ui.allocate_exact_size(vec2(22.0, 22.0), Sense::hover());
-                            paint_monitor(ui, icon.center(), ui.visuals().weak_text_color());
-                            let text_width = (ui.available_width() - 77.0).max(32.0);
-                            ui.allocate_ui_with_layout(
-                                vec2(text_width, 36.0),
-                                Layout::top_down(Align::Min),
-                                |ui| {
-                                    ui.add(
-                                        egui::Label::new(RichText::new(&desktop.name).strong())
-                                            .truncate(),
-                                    );
-                                    ui.colored_label(
-                                        if running {
-                                            GREEN
-                                        } else {
-                                            ui.visuals().weak_text_color()
-                                        },
-                                        if running { "Running" } else { "Stopped" },
-                                    );
-                                },
-                            );
-                            let label = if running { "Open" } else { "Start" };
-                            if ui
-                                .add_enabled(
-                                    !busy,
-                                    Button::new(RichText::new(label).color(ACCENT))
-                                        .min_size(vec2(61.0, 38.0)),
-                                )
-                                .clicked()
-                            {
-                                if running {
-                                    match Viewer::open(host, name, &desktop, ui.ctx()) {
-                                        Some(viewer) => {
-                                            self.viewer = Some(viewer);
-                                            self.message = None;
-                                        }
-                                        None => self.message = Some(
-                                            "Couldn’t open the desktop. Check the SSH connection."
-                                                .into(),
-                                        ),
-                                    }
-                                } else {
-                                    request(host, &json!({"op":"start","id":desktop.id}));
-                                }
+                if desktop_card(ui, width, host, &desktop, running, !busy) {
+                    if running {
+                        match Viewer::open(host, name, &desktop, ui.ctx()) {
+                            Some(viewer) => {
+                                self.viewer = Some(viewer);
+                                self.message = None;
                             }
-                        });
-                    });
+                            None => {
+                                self.message = Some(
+                                    "Couldn’t open the desktop. Check the SSH connection.".into(),
+                                )
+                            }
+                        }
+                    } else {
+                        request(host, &json!({"op":"start","id":desktop.id}));
+                    }
+                }
                 ui.add_space(6.0);
             }
         }
         false
     }
+}
+
+fn host_header(ui: &mut Ui, width: f32, host: &str, name: &str, busy: bool, ready: bool) -> bool {
+    let (row, _) = ui.allocate_exact_size(vec2(width, 44.0), Sense::hover());
+    let create = Rect::from_min_size(
+        pos2(row.right() - 103.0, row.top() + 2.0),
+        vec2(103.0, 40.0),
+    );
+    let refresh = Rect::from_min_size(pos2(create.left() - 36.0, create.top()), vec2(30.0, 40.0));
+    let name_rect = Rect::from_min_max(row.min, pos2(refresh.left() - 6.0, row.bottom()));
+    // The row above owns the layout slot. Placing its children must leave the parent cursor alone.
+    let mut title = ui.new_child(
+        UiBuilder::new()
+            .id_salt((host, "heading"))
+            .max_rect(name_rect)
+            .layout(Layout::left_to_right(Align::Center)),
+    );
+    title.set_clip_rect(ui.clip_rect().intersect(name_rect));
+    title
+        .add(egui::Label::new(RichText::new(name).size(16.0).strong()).truncate())
+        .on_hover_text(name);
+
+    let create_ui = UiBuilder::new()
+        .id_salt((host, "new desktop"))
+        .max_rect(create);
+    let mut create_ui = ui.new_child(if ready {
+        create_ui
+    } else {
+        create_ui.disabled()
+    });
+    let new_desktop = create_ui
+        .place(
+            create,
+            Button::new(RichText::new("+ New desktop").size(12.0)),
+        )
+        .clicked();
+
+    let refresh_ui = UiBuilder::new()
+        .id_salt((host, "refresh"))
+        .max_rect(refresh);
+    let refresh_ui = ui.new_child(if busy {
+        refresh_ui.disabled()
+    } else {
+        refresh_ui
+    });
+    let response = refresh_ui.interact(refresh, refresh_ui.scope_id(), Sense::click());
+    response
+        .widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, !busy, "Refresh desktops"));
+    if response.hovered() {
+        ui.painter()
+            .rect_filled(refresh, 6.0, Color32::from_gray(42));
+    }
+    let center = refresh.center();
+    let color = if busy {
+        ui.visuals().weak_text_color()
+    } else {
+        ui.visuals().text_color()
+    };
+    let stroke = Stroke::new(1.4, color);
+    let arc = (0..15)
+        .map(|step| {
+            let angle = 0.42 + step as f32 * 5.1 / 14.0;
+            center + vec2(angle.cos(), angle.sin()) * 6.0
+        })
+        .collect::<Vec<_>>();
+    let tip = arc[14];
+    ui.painter().add(egui::Shape::line(arc, stroke));
+    ui.painter()
+        .line_segment([tip, tip - vec2(4.0, 0.0)], stroke);
+    ui.painter()
+        .line_segment([tip, tip - vec2(0.0, 4.0)], stroke);
+    if response.clicked() {
+        request(host, &json!({"op":"list"}));
+    }
+    new_desktop
+}
+
+fn desktop_card(
+    ui: &mut Ui,
+    width: f32,
+    host: &str,
+    desktop: &Desktop,
+    running: bool,
+    enabled: bool,
+) -> bool {
+    let (card, _) = ui.allocate_exact_size(vec2(width, 60.0), Sense::hover());
+    ui.painter().rect(
+        card,
+        10.0,
+        Color32::from_rgb(22, 22, 27),
+        Stroke::new(1.0, Color32::from_gray(49)),
+        egui::StrokeKind::Inside,
+    );
+    let row = card.shrink(10.0);
+    paint_monitor(
+        ui,
+        row.left_center() + vec2(11.0, 0.0),
+        ui.visuals().weak_text_color(),
+    );
+    let button = Rect::from_center_size(row.right_center() - vec2(34.0, 0.0), vec2(68.0, 38.0));
+    let label_area = Rect::from_min_max(
+        row.min + vec2(31.0, 0.0),
+        pos2(button.left() - 10.0, row.bottom()),
+    );
+    let mut labels = ui.new_child(
+        UiBuilder::new()
+            .id_salt((host, &desktop.id, "labels"))
+            .max_rect(label_area)
+            .layout(Layout::top_down(Align::Min)),
+    );
+    labels.set_clip_rect(ui.clip_rect().intersect(label_area));
+    labels
+        .add(egui::Label::new(RichText::new(&desktop.name).strong()).truncate())
+        .on_hover_text(&desktop.name);
+    labels.colored_label(
+        if running {
+            GREEN
+        } else {
+            ui.visuals().weak_text_color()
+        },
+        if running { "Running" } else { "Stopped" },
+    );
+    let button_ui = UiBuilder::new()
+        .id_salt((host, &desktop.id, "action"))
+        .max_rect(button);
+    let mut button_ui = ui.new_child(if enabled {
+        button_ui
+    } else {
+        button_ui.disabled()
+    });
+    let label = if running { "Open" } else { "Start" };
+    button_ui
+        .place(button, Button::new(RichText::new(label).color(ACCENT)))
+        .clicked()
 }
 
 pub(super) fn paint_monitor(ui: &Ui, center: egui::Pos2, color: Color32) {
