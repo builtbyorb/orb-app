@@ -1,4 +1,4 @@
-use crate::{save_json, ssh_identity};
+use crate::{save_json, ssh_identity, tailnet::State as TailnetState};
 use eframe::egui::{
     self, Align, Align2, Button, Color32, Direction, FontId, Frame, Label, Layout, Margin, Rect,
     RichText, Sense, Stroke, StrokeKind, TextEdit, Ui, UiBuilder, vec2,
@@ -481,7 +481,8 @@ impl Servers {
         }
     }
 
-    pub fn show(&mut self, ui: &mut Ui, tailnet_connected: bool) {
+    pub fn show(&mut self, ui: &mut Ui, tailnet: &TailnetState) -> bool {
+        let tailnet_connected = *tailnet == TailnetState::Connected;
         if let Some(message) = &self.feedback {
             ui.colored_label(MUTED, message);
             ui.add_space(8.0);
@@ -489,18 +490,22 @@ impl Servers {
         let mut action = None;
         match &mut self.screen {
             Screen::List => {
-                let peers = known_peers();
+                let snapshot = tailnet_connected.then(peer_snapshot).flatten();
+                let ready = snapshot.is_some();
+                let peers = snapshot.unwrap_or_default();
                 let mut connected = self
                     .sessions
                     .values()
                     .filter(|session| session.status.state == "connected")
                     .peekable();
-                if peers.is_empty() && self.remembered.is_empty() && connected.peek().is_none() {
-                    ui.label(if tailnet_connected {
-                        "No Tailscale devices are visible to Orb."
-                    } else {
-                        "Connect to Tailscale in Settings to see your devices."
-                    });
+                if (!tailnet_connected
+                    || !ready
+                    || (peers.is_empty()
+                        && self.remembered.is_empty()
+                        && connected.peek().is_none()))
+                    && server_notice(ui, tailnet, ready)
+                {
+                    return true;
                 }
                 ui.ctx().request_repaint_after(Duration::from_secs(2));
                 let mut other = peers
@@ -677,12 +682,15 @@ impl Servers {
             None => {}
         }
         let Some(id) = self.displayed_peer().map(str::to_owned) else {
-            return;
+            return false;
         };
         if let Some(session) = self.sessions.get(&id) {
             match session.status.state.as_str() {
                 "working" => {
-                    ui.colored_label(MUTED, &session.status.message);
+                    ui.horizontal(|ui| {
+                        ui.add(egui::Spinner::new().size(16.0).color(ACCENT));
+                        ui.colored_label(MUTED, &session.status.message);
+                    });
                     if ui.button("Cancel").clicked() {
                         self.feedback = Some("SSH connection canceled.".into());
                         self.disconnect(&id);
@@ -694,6 +702,7 @@ impl Servers {
                 _ => {}
             }
         }
+        false
     }
 
     fn verify(&mut self, ui: &Ui, id: &str, fingerprint: String) {
@@ -754,9 +763,101 @@ fn refresh_peer(ui: &Ui, peer: &mut Peer) {
 }
 
 fn known_peers() -> Vec<Peer> {
-    native_json::<Option<Vec<Peer>>>(|buf, size| unsafe { OrbPeers(buf, size) })
-        .flatten()
-        .unwrap_or_default()
+    peer_snapshot().unwrap_or_default()
+}
+
+fn peer_snapshot() -> Option<Vec<Peer>> {
+    native_json::<Option<Vec<Peer>>>(|buf, size| unsafe { OrbPeers(buf, size) }).flatten()
+}
+
+fn server_notice(ui: &mut Ui, state: &TailnetState, peers_ready: bool) -> bool {
+    let (title, detail, loading, settings) = match state {
+        TailnetState::Connecting => (
+            "Connecting to Tailscale",
+            "Orb will show your servers once the connection is ready.",
+            true,
+            false,
+        ),
+        TailnetState::Reconnecting => (
+            "Reconnecting to Tailscale",
+            "Waiting for Tailscale to respond.",
+            true,
+            false,
+        ),
+        TailnetState::Stopping => (
+            "Disconnecting from Tailscale",
+            "Waiting for the connection to close.",
+            true,
+            false,
+        ),
+        TailnetState::Offline => (
+            "No network connection",
+            "Orb will try again when your network returns.",
+            false,
+            false,
+        ),
+        TailnetState::Login => (
+            "Sign in to Tailscale",
+            "Finish signing in to see your servers.",
+            false,
+            true,
+        ),
+        TailnetState::Approval => (
+            "Tailscale approval required",
+            "Approve this device in the Tailscale admin console.",
+            false,
+            true,
+        ),
+        TailnetState::Error => (
+            "Couldn’t connect to Tailscale",
+            "Try connecting again in Settings.",
+            false,
+            true,
+        ),
+        TailnetState::Disconnected => (
+            "Tailscale is disconnected",
+            "Connect to Tailscale to see your servers.",
+            false,
+            true,
+        ),
+        TailnetState::Connected if !peers_ready => (
+            "Loading servers",
+            "Retrieving devices from Tailscale.",
+            true,
+            false,
+        ),
+        TailnetState::Connected => (
+            "No servers found",
+            "No other devices are visible to Orb on this tailnet.",
+            false,
+            false,
+        ),
+    };
+    let width = ui.available_width();
+    let open_settings = Frame::NONE
+        .fill(Color32::from_rgb(22, 22, 27))
+        .stroke(Stroke::new(1.0, Color32::from_gray(49)))
+        .corner_radius(10.0)
+        .inner_margin(Margin::same(12))
+        .show(ui, |ui| {
+            ui.set_width((width - 26.0).max(1.0));
+            ui.horizontal(|ui| {
+                if loading {
+                    ui.add(egui::Spinner::new().size(16.0).color(ACCENT));
+                }
+                ui.label(RichText::new(title).strong());
+            });
+            ui.colored_label(MUTED, detail);
+            if settings {
+                ui.add_space(6.0);
+                action_button(ui, 128.0, "Open Settings", false, true)
+            } else {
+                false
+            }
+        })
+        .inner;
+    ui.add_space(10.0);
+    open_settings
 }
 
 fn native_json<T: DeserializeOwned>(read: impl Fn(*mut c_char, c_int) -> c_int) -> Option<T> {
@@ -1073,7 +1174,10 @@ fn show_vitals(ui: &mut Ui, status: &Status, history: &History) {
         return;
     }
     let Some(vitals) = vitals else {
-        ui.colored_label(MUTED, "Reading server vitals…");
+        ui.horizontal(|ui| {
+            ui.add(egui::Spinner::new().size(16.0).color(ACCENT));
+            ui.colored_label(MUTED, "Reading server vitals…");
+        });
         return;
     };
 

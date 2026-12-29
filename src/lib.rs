@@ -6,8 +6,8 @@ mod ssh_key_card;
 mod tailnet;
 
 use eframe::egui::{
-    self, Align, Align2, Button, Color32, Frame, Id, Key, Layout, Modifiers, Pos2, Rect, Sense,
-    Stroke, StrokeKind, TextEdit, Ui, UiBuilder, pos2, vec2,
+    self, Align, Align2, Button, Color32, Frame, Id, Key, Layout, Modifiers, Rect, Sense, Stroke,
+    StrokeKind, TextEdit, Ui, UiBuilder, pos2, vec2,
 };
 use jni::{
     jni_sig, jni_str,
@@ -265,7 +265,7 @@ impl Orb {
                     || input.consume_key(Modifiers::NONE, Key::BrowserBack)
             });
         if nested {
-            if chevron(ui, leading, false, "Back", false) || back_key {
+            if navigation_button(ui, leading, NavigationIcon::Back, "Back", false) || back_key {
                 self.servers.back();
                 return;
             }
@@ -288,7 +288,9 @@ impl Orb {
                     .auto_shrink([false, true])
                     .show(ui, |ui| {
                         if self.page == Page::Server {
-                            self.servers.show(ui, self.tailnet.connected());
+                            if self.servers.show(ui, self.tailnet.state()) {
+                                self.page = Page::Settings;
+                            }
                             return;
                         }
                         self.tailnet.show(ui);
@@ -372,7 +374,13 @@ impl Orb {
                     .align(Align2::LEFT_CENTER),
             );
         });
-        if chevron(ui, collapse, false, "Close sidebar", self.sidebar_open) {
+        if navigation_button(
+            ui,
+            collapse,
+            NavigationIcon::Back,
+            "Close sidebar",
+            self.sidebar_open,
+        ) {
             ui.memory_mut(|memory| memory.surrender_focus(search_id));
             self.sidebar_open = false;
         }
@@ -620,10 +628,21 @@ impl eframe::App for Orb {
 }
 
 fn sidebar_trigger(ui: &mut Ui, rect: Rect, drawer_visible: bool) -> bool {
-    !drawer_visible && chevron(ui, rect, true, "Open sidebar", false)
+    !drawer_visible && navigation_button(ui, rect, NavigationIcon::Menu, "Open sidebar", false)
 }
 
-fn chevron(ui: &mut Ui, rect: Rect, points_right: bool, label: &str, active: bool) -> bool {
+enum NavigationIcon {
+    Back,
+    Menu,
+}
+
+fn navigation_button(
+    ui: &mut Ui,
+    rect: Rect,
+    glyph: NavigationIcon,
+    label: &str,
+    active: bool,
+) -> bool {
     let response = ui.interact(rect, ui.scope_id().with(label), Sense::click());
     response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, label));
     let highlighted =
@@ -652,18 +671,24 @@ fn chevron(ui: &mut Ui, rect: Rect, points_right: bool, label: &str, active: boo
         Stroke::new(1.0, border),
         StrokeKind::Inside,
     );
-    paint_chevron(ui, rect.center(), points_right, icon);
+    let center = rect.center();
+    let stroke = Stroke::new(1.8, icon);
+    match glyph {
+        NavigationIcon::Back => {
+            let tip = center - vec2(3.0, 0.0);
+            ui.painter()
+                .line_segment([center + vec2(3.0, -6.0), tip], stroke);
+            ui.painter()
+                .line_segment([tip, center + vec2(3.0, 6.0)], stroke);
+        }
+        NavigationIcon::Menu => {
+            for y in [-5.0, 0.0, 5.0] {
+                ui.painter()
+                    .line_segment([center + vec2(-7.0, y), center + vec2(7.0, y)], stroke);
+            }
+        }
+    }
     response.clicked()
-}
-
-fn paint_chevron(ui: &Ui, center: Pos2, points_right: bool, color: Color32) {
-    let direction = if points_right { 1.0 } else { -1.0 };
-    let tip = center + vec2(3.0 * direction, 0.0);
-    let stroke = Stroke::new(1.8, color);
-    ui.painter()
-        .line_segment([center + vec2(-3.0 * direction, -6.0), tip], stroke);
-    ui.painter()
-        .line_segment([tip, center + vec2(-3.0 * direction, 6.0)], stroke);
 }
 
 #[unsafe(no_mangle)]

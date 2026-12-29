@@ -29,7 +29,7 @@ struct Status {
 
 #[derive(Default, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
-enum State {
+pub(super) enum State {
     #[default]
     Disconnected,
     Connecting,
@@ -188,6 +188,10 @@ impl Tailnet {
         if settings_open || self.open_login || self.forgetting {
             ctx.request_repaint_after(Duration::from_millis(500));
         }
+    }
+
+    pub(super) fn state(&self) -> &State {
+        &self.status.state
     }
 
     pub fn connected(&self) -> bool {
