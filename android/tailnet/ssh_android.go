@@ -81,12 +81,12 @@ func OrbPeers(buf *C.char, size C.int) C.int {
 type sshJob struct {
 	cancel context.CancelFunc
 	trust  chan string
+	state  sshUpdate
 }
 
 var (
-	sshMu     sync.Mutex
-	activeSSH *sshJob
-	sshState  = sshUpdate{State: "idle"}
+	sshMu   sync.Mutex
+	sshJobs = make(map[string]*sshJob)
 )
 
 //export OrbSSHStart
@@ -114,13 +114,15 @@ func OrbSSHStart(id, user, identity, pinned *C.char, port C.int, password *C.cha
 
 	sshMu.Lock()
 	defer sshMu.Unlock()
-	if activeSSH != nil {
+	if sshJobs[peerID] != nil {
 		return 0
 	}
 	ctx, cancel := context.WithCancel(parent)
-	job := &sshJob{cancel: cancel, trust: make(chan string, 1)}
-	activeSSH = job
-	sshState = sshUpdate{State: "working", Message: "Connecting through Tailscale…"}
+	job := &sshJob{
+		cancel: cancel, trust: make(chan string, 1),
+		state: sshUpdate{State: "working", Message: "Connecting through Tailscale…"},
+	}
+	sshJobs[peerID] = job
 	req := sshRequest{
 		address: net.JoinHostPort(ip, strconv.Itoa(int(port))), user: username,
 		identity: C.GoString(identity), pinned: C.GoString(pinned),
@@ -131,16 +133,15 @@ func OrbSSHStart(id, user, identity, pinned *C.char, port C.int, password *C.cha
 		defer func() {
 			sshMu.Lock()
 			defer sshMu.Unlock()
-			activeSSH = nil
-			if ctx.Err() != nil {
-				sshState = sshUpdate{State: "idle"}
+			if ctx.Err() != nil && sshJobs[peerID] == job {
+				delete(sshJobs, peerID)
 			}
 		}()
 		runSSH(ctx, dial, req, job.trust, func(result sshUpdate) {
 			sshMu.Lock()
 			defer sshMu.Unlock()
-			if ctx.Err() == nil {
-				sshState = result
+			if ctx.Err() == nil && sshJobs[peerID] == job {
+				job.state = result
 			}
 		})
 	}()
@@ -148,32 +149,37 @@ func OrbSSHStart(id, user, identity, pinned *C.char, port C.int, password *C.cha
 }
 
 //export OrbSSHStatus
-func OrbSSHStatus(buf *C.char, size C.int) C.int {
+func OrbSSHStatus(id, buf *C.char, size C.int) C.int {
 	sshMu.Lock()
-	state := sshState
+	state := sshUpdate{State: "idle"}
+	if job := sshJobs[C.GoString(id)]; job != nil {
+		state = job.state
+	}
 	sshMu.Unlock()
 	return copyJSON(state, buf, size)
 }
 
 //export OrbSSHTrust
-func OrbSSHTrust(fingerprint *C.char) {
+func OrbSSHTrust(id, fingerprint *C.char) {
 	sshMu.Lock()
 	defer sshMu.Unlock()
 	value := C.GoString(fingerprint)
-	if activeSSH != nil && sshState.State == "verify" && sshState.Fingerprint == value {
+	job := sshJobs[C.GoString(id)]
+	if job != nil && job.state.State == "verify" && job.state.Fingerprint == value {
 		select {
-		case activeSSH.trust <- value:
+		case job.trust <- value:
 		default:
 		}
 	}
 }
 
 //export OrbSSHCancel
-func OrbSSHCancel() {
+func OrbSSHCancel(id *C.char) {
 	sshMu.Lock()
 	defer sshMu.Unlock()
-	if activeSSH != nil {
-		activeSSH.cancel()
+	peerID := C.GoString(id)
+	if job := sshJobs[peerID]; job != nil {
+		delete(sshJobs, peerID)
+		job.cancel()
 	}
-	sshState = sshUpdate{State: "idle"}
 }

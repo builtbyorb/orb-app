@@ -32,9 +32,9 @@ unsafe extern "C" {
         length: c_int,
         install: c_int,
     ) -> c_int;
-    fn OrbSSHStatus(buffer: *mut c_char, length: c_int) -> c_int;
-    fn OrbSSHTrust(fingerprint: *const c_char);
-    fn OrbSSHCancel();
+    fn OrbSSHStatus(id: *const c_char, buffer: *mut c_char, length: c_int) -> c_int;
+    fn OrbSSHTrust(id: *const c_char, fingerprint: *const c_char);
+    fn OrbSSHCancel(id: *const c_char);
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -45,7 +45,7 @@ struct Peer {
     online: bool,
 }
 
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
 struct Profile {
     username: String,
     port: u16,
@@ -70,7 +70,7 @@ enum Action {
     Configure(Peer),
     Connect(Peer),
     OpenSession(Peer),
-    Disconnect,
+    Disconnect(String),
     Submit {
         peer: Peer,
         profile: Profile,
@@ -89,10 +89,11 @@ struct Status {
     vitals_unavailable: bool,
 }
 
-struct Pending {
+struct Session {
     peer: Peer,
     profile: Profile,
-    install: bool,
+    status: Status,
+    history: History,
 }
 
 pub(super) struct Servers {
@@ -100,10 +101,8 @@ pub(super) struct Servers {
     root: Option<PathBuf>,
     profiles: BTreeMap<String, Profile>,
     profiles_available: bool,
-    pending: Option<Pending>,
-    status: Status,
+    sessions: BTreeMap<String, Session>,
     feedback: Option<String>,
-    history: History,
 }
 
 impl Servers {
@@ -125,10 +124,8 @@ impl Servers {
             root,
             profiles_available: feedback.is_none(),
             profiles,
-            pending: None,
-            status: Status::default(),
+            sessions: BTreeMap::new(),
             feedback,
-            history: History::default(),
         }
     }
 
@@ -140,26 +137,36 @@ impl Servers {
         }
     }
 
-    pub fn back(&mut self) -> bool {
-        match self.screen {
-            Screen::List => true,
-            _ => {
-                if self.status.state != "connected" {
-                    self.cancel();
-                }
-                self.feedback = None;
-                self.screen = Screen::List;
-                false
-            }
+    fn displayed_peer(&self) -> Option<&str> {
+        match &self.screen {
+            Screen::List => None,
+            Screen::Configure(form) => Some(&form.peer.id),
+            Screen::Session(peer) => Some(&peer.id),
         }
     }
 
-    fn cancel(&mut self) {
-        if self.pending.take().is_some() {
-            unsafe { OrbSSHCancel() };
+    pub fn back(&mut self) -> bool {
+        let Some(id) = self.displayed_peer().map(str::to_owned) else {
+            return true;
+        };
+        if self
+            .sessions
+            .get(&id)
+            .is_some_and(|session| session.status.state != "connected")
+        {
+            self.cancel(&id);
         }
-        self.status = Status::default();
-        self.history = History::default();
+        self.feedback = None;
+        self.screen = Screen::List;
+        false
+    }
+
+    fn cancel(&mut self, id: &str) {
+        if self.sessions.remove(id).is_some()
+            && let Ok(id) = CString::new(id)
+        {
+            unsafe { OrbSSHCancel(id.as_ptr()) };
+        }
     }
 
     fn configure(&mut self, peer: Peer) {
@@ -218,17 +225,19 @@ impl Servers {
         };
         if start() == Some(1) {
             self.feedback = None;
-            self.status = Status {
-                state: "working".into(),
-                message: "Connecting…".into(),
-                ..Status::default()
-            };
-            self.history = History::default();
-            self.pending = Some(Pending {
-                peer: peer.clone(),
-                profile,
-                install,
-            });
+            self.sessions.insert(
+                peer.id.clone(),
+                Session {
+                    peer: peer.clone(),
+                    profile,
+                    status: Status {
+                        state: "working".into(),
+                        message: "Connecting…".into(),
+                        ..Status::default()
+                    },
+                    history: History::default(),
+                },
+            );
             if !install {
                 self.screen = Screen::Session(peer.clone());
             }
@@ -239,63 +248,73 @@ impl Servers {
     }
 
     fn poll(&mut self, ui: &Ui) {
-        let Some(pending) = &mut self.pending else {
-            return;
-        };
-        ui.ctx().request_repaint_after(Duration::from_millis(
-            if self.status.state == "connected" {
-                750
-            } else {
-                250
-            },
-        ));
-        self.status = native_json(OrbSSHStatus).unwrap_or_default();
-
-        if let Some(reading) = &self.status.vitals {
-            self.history.record(reading);
+        let displayed = self.displayed_peer().map(str::to_owned);
+        let mut completed = Vec::new();
+        let mut profiles_changed = false;
+        for (id, session) in &mut self.sessions {
+            let Ok(id_c) = CString::new(id.as_str()) else {
+                continue;
+            };
+            ui.ctx().request_repaint_after(Duration::from_millis(
+                if session.status.state == "connected" {
+                    750
+                } else {
+                    250
+                },
+            ));
+            let Some(status) =
+                native_json(|buf, size| unsafe { OrbSSHStatus(id_c.as_ptr(), buf, size) })
+            else {
+                continue;
+            };
+            session.status = status;
+            if let Some(reading) = &session.status.vitals {
+                session.history.record(reading);
+            }
+            match session.status.state.as_str() {
+                "installed" | "connected" => {
+                    if !session.status.fingerprint.is_empty() {
+                        session
+                            .profile
+                            .fingerprint
+                            .clone_from(&session.status.fingerprint);
+                        if self.profiles.get(id) != Some(&session.profile) {
+                            self.profiles.insert(id.clone(), session.profile.clone());
+                            profiles_changed = true;
+                        }
+                    }
+                    if session.status.state == "installed" {
+                        completed.push(id.clone());
+                        if displayed.as_ref() == Some(id) {
+                            self.screen = Screen::List;
+                            self.feedback =
+                                Some("SSH key installed and key-based sign-in verified.".into());
+                        }
+                    }
+                }
+                "error" | "idle" => {
+                    completed.push(id.clone());
+                    let message = if session.status.message.is_empty() {
+                        "The SSH connection ended."
+                    } else {
+                        &session.status.message
+                    };
+                    self.feedback = Some(format!("{} · {message}", session.peer.name));
+                }
+                _ => {}
+            }
         }
-        match self.status.state.as_str() {
-            "installed" | "connected" if !self.status.fingerprint.is_empty() => {
-                let changed = pending.profile.fingerprint != self.status.fingerprint
-                    || self.profiles.get(&pending.peer.id).is_none_or(|old| {
-                        old.username != pending.profile.username || old.port != pending.profile.port
-                    });
-                pending
-                    .profile
-                    .fingerprint
-                    .clone_from(&self.status.fingerprint);
-                if changed {
-                    self.profiles
-                        .insert(pending.peer.id.clone(), pending.profile.clone());
-                    if self
-                        .root
-                        .as_ref()
-                        .is_none_or(|root| save_profiles(root, &self.profiles).is_err())
-                    {
-                        self.feedback = Some(
-                            "SSH sign-in worked, but Orb couldn’t save the connection settings."
-                                .into(),
-                        );
-                    }
-                }
-                if pending.install && self.status.state == "installed" {
-                    self.pending = None;
-                    self.screen = Screen::List;
-                    if self.feedback.is_none() {
-                        self.feedback =
-                            Some("SSH key installed and key-based sign-in verified.".into());
-                    }
-                }
-            }
-            "error" => {
-                self.pending = None;
-                self.feedback = Some(self.status.message.clone());
-            }
-            "idle" => {
-                self.pending = None;
-                self.feedback = Some("The SSH connection ended.".into());
-            }
-            _ => {}
+        for id in completed {
+            self.cancel(&id);
+        }
+        if profiles_changed
+            && self
+                .root
+                .as_ref()
+                .is_none_or(|root| save_profiles(root, &self.profiles).is_err())
+        {
+            self.feedback =
+                Some("SSH sign-in worked, but Orb couldn’t save the connection settings.".into());
         }
     }
 
@@ -308,15 +327,16 @@ impl Servers {
         let mut action = None;
         match &mut self.screen {
             Screen::List => {
-                let peers = native_json::<Option<Vec<Peer>>>(OrbPeers)
-                    .flatten()
-                    .unwrap_or_default();
-                let connected = self
-                    .pending
-                    .as_ref()
-                    .filter(|_| self.status.state == "connected")
-                    .map(|pending| &pending.peer);
-                if peers.is_empty() && connected.is_none() {
+                let peers =
+                    native_json::<Option<Vec<Peer>>>(|buf, size| unsafe { OrbPeers(buf, size) })
+                        .flatten()
+                        .unwrap_or_default();
+                let mut connected = self
+                    .sessions
+                    .values()
+                    .filter(|session| session.status.state == "connected")
+                    .peekable();
+                if peers.is_empty() && connected.peek().is_none() {
                     ui.label(if tailnet_connected {
                         "No Tailscale devices are visible to Orb."
                     } else {
@@ -324,26 +344,33 @@ impl Servers {
                     });
                 }
                 ui.ctx().request_repaint_after(Duration::from_secs(2));
-                if let Some(peer) = connected {
-                    action = peer_card(ui, peer, true, true);
-                    if peers.iter().any(|other| other.id != peer.id) {
-                        ui.add_space(6.0);
-                        ui.separator();
-                        ui.add_space(6.0);
-                    }
-                }
-                for peer in peers
+                let mut other = peers
                     .iter()
-                    .filter(|peer| connected.is_none_or(|active| active.id != peer.id))
-                {
-                    action = peer_card(ui, peer, false, self.pending.is_none()).or(action);
+                    .filter(|peer| {
+                        self.sessions
+                            .get(&peer.id)
+                            .is_none_or(|session| session.status.state != "connected")
+                    })
+                    .peekable();
+                let has_connected = connected.peek().is_some();
+                for session in connected {
+                    action = peer_card(ui, &session.peer, true, true).or(action);
+                    ui.add_space(8.0);
+                }
+                if has_connected && other.peek().is_some() {
+                    ui.separator();
+                    ui.add_space(6.0);
+                }
+                for peer in other {
+                    action = peer_card(ui, peer, false, !self.sessions.contains_key(&peer.id))
+                        .or(action);
                     ui.add_space(8.0);
                 }
             }
             Screen::Configure(form) => {
                 device_header(ui, &form.peer, false);
                 ui.add_space(14.0);
-                let enabled = self.pending.is_none();
+                let enabled = !self.sessions.contains_key(&form.peer.id);
                 ui.add_enabled_ui(enabled, |ui| {
                     field(ui, "Username", &mut form.username, "e.g. renz", false);
                     field(ui, "SSH port", &mut form.port, "22", false);
@@ -391,17 +418,20 @@ impl Servers {
                 });
             }
             Screen::Session(peer) => {
-                let connected = self.status.state == "connected";
-                device_header(ui, peer, connected);
-                if connected {
+                let connected = self
+                    .sessions
+                    .get(&peer.id)
+                    .filter(|session| session.status.state == "connected");
+                device_header(ui, peer, connected.is_some());
+                if let Some(session) = connected {
                     ui.add_space(8.0);
                     if action_button(ui, 112.0, "Disconnect", false, true) {
-                        action = Some(Action::Disconnect);
+                        action = Some(Action::Disconnect(peer.id.clone()));
                     }
                     ui.add_space(8.0);
                     ui.separator();
                     ui.add_space(6.0);
-                    show_vitals(ui, &self.status, &self.history);
+                    show_vitals(ui, &session.status, &session.history);
                 }
             }
         }
@@ -409,8 +439,8 @@ impl Servers {
         match action {
             Some(Action::Configure(peer)) => self.configure(peer),
             Some(Action::OpenSession(peer)) => self.screen = Screen::Session(peer),
-            Some(Action::Disconnect) => {
-                self.cancel();
+            Some(Action::Disconnect(id)) => {
+                self.cancel(&id);
                 self.feedback = None;
                 self.screen = Screen::List;
             }
@@ -431,19 +461,25 @@ impl Servers {
             }
             None => {}
         }
-        if self.pending.is_some() && self.status.state == "working" {
-            ui.colored_label(MUTED, &self.status.message);
-            if ui.button("Cancel").clicked() {
-                self.cancel();
+        let Some(id) = self.displayed_peer().map(str::to_owned) else {
+            return;
+        };
+        if let Some(session) = self.sessions.get(&id) {
+            match session.status.state.as_str() {
+                "working" => {
+                    ui.colored_label(MUTED, &session.status.message);
+                    if ui.button("Cancel").clicked() {
+                        self.cancel(&id);
+                        self.feedback = Some("SSH connection canceled.".into());
+                    }
+                }
+                "verify" => self.verify(ui, &id, session.status.fingerprint.clone()),
+                _ => {}
             }
-        }
-        if self.pending.is_some() && self.status.state == "verify" {
-            self.verify(ui);
         }
     }
 
-    fn verify(&mut self, ui: &Ui) {
-        let fingerprint = self.status.fingerprint.clone();
+    fn verify(&mut self, ui: &Ui, id: &str, fingerprint: String) {
         let modal =
             egui::Modal::new(egui::Id::unique("verify-ssh-fingerprint")).show(ui.ctx(), |ui| {
                 ui.set_max_width(280.0);
@@ -465,24 +501,24 @@ impl Servers {
                 .inner
             });
         if modal.inner.0 || modal.should_close() {
-            self.cancel();
+            self.cancel(id);
             self.feedback = Some("SSH connection canceled.".into());
         } else if modal.inner.1
-            && let Ok(value) = CString::new(fingerprint)
+            && let (Ok(id_c), Ok(value)) = (CString::new(id), CString::new(fingerprint))
         {
-            unsafe { OrbSSHTrust(value.as_ptr()) };
-            self.status.state = "working".into();
-            self.status.message = "Signing in…".into();
+            unsafe { OrbSSHTrust(id_c.as_ptr(), value.as_ptr()) };
+            if let Some(session) = self.sessions.get_mut(id) {
+                session.status.state = "working".into();
+                session.status.message = "Signing in…".into();
+            }
         }
     }
 }
 
-fn native_json<T: DeserializeOwned>(
-    read: unsafe extern "C" fn(*mut c_char, c_int) -> c_int,
-) -> Option<T> {
+fn native_json<T: DeserializeOwned>(read: impl Fn(*mut c_char, c_int) -> c_int) -> Option<T> {
     let mut buf = vec![0u8; 4096];
     loop {
-        let count = unsafe { read(buf.as_mut_ptr().cast(), c_int::try_from(buf.len()).ok()?) };
+        let count = read(buf.as_mut_ptr().cast(), c_int::try_from(buf.len()).ok()?);
         if count > 0 {
             return serde_json::from_slice(buf.get(..count as usize)?).ok();
         }
@@ -559,7 +595,7 @@ fn peer_card(ui: &mut Ui, peer: &Peer, connected: bool, enabled: bool) -> Option
                     })
                 } else if right_clicked {
                     Some(if connected {
-                        Action::Disconnect
+                        Action::Disconnect(peer.id.clone())
                     } else {
                         Action::Connect(peer.clone())
                     })

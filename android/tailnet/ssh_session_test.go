@@ -77,7 +77,7 @@ func TestSSHSetupAndHostVerification(t *testing.T) {
 		}
 	}()
 
-	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 12*time.Second)
 	defer cancel()
 	dial := (&net.Dialer{}).DialContext
 	fingerprint := ssh.FingerprintSHA256(hostKey.PublicKey())
@@ -128,19 +128,30 @@ func TestSSHSetupAndHostVerification(t *testing.T) {
 		t.Fatal("authorized_keys did not preserve the existing entry and one Orb key")
 	}
 
-	reports, _, stop = start(false, fingerprint)
-	waitFor(reports, "connected")
-	select {
-	case sample := <-reports:
-		if sample.Vitals == nil || sample.Vitals.RAM == nil ||
-			sample.Vitals.RAM.Total != 16*1024*1024*1024 || sample.Vitals.GPU == nil ||
-			*sample.Vitals.GPU != 18 || sample.Vitals.Uptime == nil || sample.Vitals.Disk == nil {
-			t.Fatalf("expected a vitals snapshot from the authenticated SSH connection, got %+v", sample)
+	first, _, stopFirst := start(false, fingerprint)
+	defer stopFirst()
+	waitFor(first, "connected")
+	checkVitals := func(reports <-chan sshUpdate) {
+		t.Helper()
+		select {
+		case sample := <-reports:
+			if sample.Vitals == nil || sample.Vitals.RAM == nil ||
+				sample.Vitals.RAM.Total != 16*1024*1024*1024 || sample.Vitals.GPU == nil ||
+				*sample.Vitals.GPU != 18 || sample.Vitals.Uptime == nil || sample.Vitals.Disk == nil {
+				t.Fatalf("expected a vitals snapshot from the authenticated SSH connection, got %+v", sample)
+			}
+		case <-ctx.Done():
+			t.Fatal("timed out waiting for SSH vitals")
 		}
-	case <-ctx.Done():
-		t.Fatal("timed out waiting for SSH vitals")
 	}
-	stop()
+	checkVitals(first)
+	second, _, stopSecond := start(false, fingerprint)
+	defer stopSecond()
+	waitFor(second, "connected")
+	checkVitals(second)
+	stopSecond()
+	checkVitals(first)
+	stopFirst()
 
 	attempts := passwords.Load()
 	reports, _, stop = start(true, "SHA256:wrong")
