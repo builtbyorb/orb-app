@@ -142,6 +142,31 @@ public final class OrbActivity extends NativeActivity {
         return copyText("Orb text", text);
     }
 
+    public String readOrbClipboard() {
+        ClipboardManager clipboard = getSystemService(ClipboardManager.class);
+        if (clipboard == null) {
+            return null;
+        }
+        try {
+            ClipData clip = clipboard.getPrimaryClip();
+            if (clip == null || clip.getItemCount() == 0) {
+                return null;
+            }
+            ClipData.Item item = clip.getItemAt(0);
+            CharSequence text = item.getText();
+            if (text != null) {
+                return text.toString();
+            }
+            Uri uri = item.getUri();
+            if (uri != null && ("https".equalsIgnoreCase(uri.getScheme()) || "http".equalsIgnoreCase(uri.getScheme()))) {
+                return uri.toString();
+            }
+            return null;
+        } catch (RuntimeException error) {
+            return null;
+        }
+    }
+
     private boolean copyText(String label, String text) {
         ClipboardManager clipboard = getSystemService(ClipboardManager.class);
         if (clipboard == null) {

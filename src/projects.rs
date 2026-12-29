@@ -216,6 +216,8 @@ struct Chat {
     attempt: Option<(String, bool, String)>,
     choosing_model: bool,
     keep_draft_focus: bool,
+    paste_requested: bool,
+    clipboard_empty_until: Option<Instant>,
     viewer_wait: Option<(String, Instant)>,
     inventory_requested: bool,
     image: Option<(String, egui::TextureHandle)>,
@@ -251,6 +253,8 @@ impl Chat {
             attempt: None,
             choosing_model: false,
             keep_draft_focus: false,
+            paste_requested: false,
+            clipboard_empty_until: None,
             viewer_wait: None,
             inventory_requested: false,
             image: None,
@@ -648,6 +652,7 @@ impl Projects {
         sidebar: &mut bool,
         desktops: &mut desktops::Desktops,
         hosts: &[(String, String)],
+        activity: &winit::platform::android::activity::AndroidApp,
     ) {
         let header = Rect::from_min_size(safe.min, vec2(safe.width(), 49.0));
         ui.painter()
@@ -692,7 +697,7 @@ impl Projects {
                 UiBuilder::new()
                     .max_rect(body)
                     .layout(Layout::top_down(Align::Min)),
-                |ui| chat_view(ui, chat, draft, self.save_error),
+                |ui| chat_view(ui, chat, draft, self.save_error, activity),
             );
             if *draft != before {
                 self.save();
@@ -942,7 +947,13 @@ fn desktop_selector(
     }
 }
 
-fn chat_view(ui: &mut Ui, chat: &mut Chat, draft: &mut Draft, save_error: bool) {
+fn chat_view(
+    ui: &mut Ui,
+    chat: &mut Chat,
+    draft: &mut Draft,
+    save_error: bool,
+    activity: &winit::platform::android::activity::AndroidApp,
+) {
     let bounds = ui.max_rect();
     let (status, detail, busy) = chat_status(chat);
     let bar = Rect::from_min_size(
@@ -1101,21 +1112,73 @@ fn chat_view(ui: &mut Ui, chat: &mut Chat, draft: &mut Draft, save_error: bool) 
                     ui.set_width(ui.available_width());
                     let draft_id = ui.make_persistent_id(("draft", chat.selected.key()));
                     let was_editing = ui.memory(|memory| memory.has_focus(draft_id));
-                    egui::ScrollArea::vertical()
-                        .id_salt("composer-draft")
-                        .max_height(editor_height)
-                        .min_scrolled_height(0.0)
-                        .auto_shrink([false, false])
-                        .show(ui, |ui| {
-                            ui.add(
-                                egui::TextEdit::multiline(&mut draft.text)
-                                    .id(draft_id)
-                                    .hint_text("Ask Codex…")
-                                    .frame(Frame::NONE)
-                                    .desired_width(ui.available_width())
-                                    .desired_rows(1),
-                            );
+                    let shortcut_paste = was_editing
+                        && ui.input_mut(|input| {
+                            let before = input.events.len();
+                            input
+                                .events
+                                .retain(|event| !matches!(event, egui::Event::Paste(_)));
+                            before != input.events.len()
                         });
+                    if std::mem::take(&mut chat.paste_requested) || shortcut_paste {
+                        if let Some(text) = crate::android_clipboard_text(activity)
+                            .ok()
+                            .flatten()
+                            .filter(|text| !text.is_empty())
+                        {
+                            ui.memory_mut(|memory| memory.request_focus(draft_id));
+                            ui.input_mut(|input| {
+                                input
+                                    .events
+                                    .push(egui::Event::Paste(text.replace("\r\n", "\n")))
+                            });
+                            chat.clipboard_empty_until = None;
+                        } else {
+                            chat.clipboard_empty_until =
+                                Some(Instant::now() + Duration::from_secs(2));
+                            ui.ctx().request_repaint_after(Duration::from_secs(2));
+                        }
+                    }
+                    ui.horizontal_top(|ui| {
+                        let empty = chat
+                            .clipboard_empty_until
+                            .is_some_and(|until| Instant::now() < until);
+                        let paste_width = if empty { 69.0 } else { 44.0 };
+                        let text_width =
+                            (ui.available_width() - paste_width - ui.spacing().item_spacing.x)
+                                .max(1.0);
+                        egui::ScrollArea::vertical()
+                            .id_salt("composer-draft")
+                            .max_width(text_width)
+                            .max_height(editor_height)
+                            .min_scrolled_height(0.0)
+                            .auto_shrink([false, false])
+                            .show(ui, |ui| {
+                                ui.add(
+                                    egui::TextEdit::multiline(&mut draft.text)
+                                        .id(draft_id)
+                                        .hint_text("Ask Codex…")
+                                        .frame(Frame::NONE)
+                                        .desired_width(ui.available_width())
+                                        .desired_rows(1),
+                                );
+                            });
+                        if ui
+                            .add_sized(
+                                [paste_width, 24.0],
+                                Button::new(
+                                    RichText::new(if empty { "No text copied" } else { "Paste" })
+                                        .small(),
+                                ),
+                            )
+                            .on_hover_text("Paste from Android clipboard")
+                            .clicked()
+                        {
+                            chat.paste_requested = true;
+                            ui.memory_mut(|memory| memory.request_focus(draft_id));
+                            ui.ctx().request_repaint();
+                        }
+                    });
                     let ready =
                         chat.joined && !draft.text.trim().is_empty() && chat.pending.is_none();
                     if show_turn_actions {
