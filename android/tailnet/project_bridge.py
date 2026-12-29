@@ -21,6 +21,7 @@ os.environ["PATH"] += os.pathsep + os.pathsep.join(str(HOME / path) for path in 
 PROJECT = re.compile(r"[a-f0-9-]{36}")
 DESKTOP = re.compile(r"[a-f0-9]{64}")
 SERVICE = "pip-runner.service"
+ORB_MARKER = RUNNER / ".orb-managed"
 UNIT = pathlib.Path(os.environ.get("XDG_CONFIG_HOME", HOME / ".config")) / "systemd/user" / SERVICE
 
 
@@ -52,8 +53,7 @@ def connect_runner(runner):
 def install(files):
     os.umask(0o077)
     # Keep existing Pip code and data together with its original supervisor.
-    marker = RUNNER / ".orb-managed"
-    if (RUNNER / "runner.js").is_file() and not marker.is_file():
+    if (RUNNER / "runner.js").is_file() and not ORB_MARKER.is_file():
         with socket.socket(socket.AF_UNIX) as runner:
             connect_runner(runner)
         return
@@ -65,7 +65,7 @@ def install(files):
         raise RuntimeError("Install and sign in to Codex CLI on this host first.")
     systemctl("show", "--property=Version")
     RUNNER.mkdir(mode=0o700, parents=True, exist_ok=True)
-    marker.touch()
+    ORB_MARKER.touch()
     names = ("runner.js", "codex-client.js", "chat-events.js", "project-tools.js",
              "runtime.js", "todo-tool.js", "desktop-control.py", "project-docs.py")
     # Commit the runner entry point last so an interrupted install remains retryable.
@@ -86,25 +86,64 @@ def install(files):
         connect_runner(runner)
 
 
+def unit_argument(value):
+    return '"' + str(value).replace('%', '%%').replace('\\', '\\\\').replace('"', '\\"') + '"'
+
+
+def legacy_unit(contents):
+    # Only replace the exact Orb v0.1.14 template. Leave Pip and edited units alone.
+    return re.fullmatch(
+        r'\[Unit\]\nDescription=Orb Codex background runner\n'
+        r'\[Service\]\nWorkingDirectory=' + re.escape(unit_argument(RUNNER)) +
+        r'\nExecStart="[^\n]+" runner\.js\nEnvironment="PATH=[^\n]+"\n'
+        r'Restart=on-failure\nUMask=0077\n\[Install\]\nWantedBy=default\.target\n',
+        contents,
+    ) is not None
+
+
+def read_unit():
+    if not UNIT.is_symlink() and UNIT.is_file():
+        return UNIT.read_text(encoding="utf-8")
+    return None
+
+
+def repair_needed():
+    return ORB_MARKER.is_file() and (not UNIT.exists() or legacy_unit(read_unit() or ""))
+
+
 def write_unit(node):
     UNIT.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-    if UNIT.exists():
-        return
-    # systemd expands specifiers even in quoted arguments.
-    quote = lambda value: '"' + str(value).replace('%', '%%').replace('\\', '\\\\').replace('"', '\\"') + '"'
-    try:
-        with UNIT.open("x", encoding="utf-8") as unit:
-            unit.write("[Unit]\nDescription=Orb Codex background runner\n"
-                       "[Service]\nWorkingDirectory=" + quote(RUNNER) +
-                       "\nExecStart=" + quote(node) + " runner.js\n"
-                       "Environment=" + quote("PATH=" + os.environ["PATH"]) +
-                       "\nRestart=on-failure\nUMask=0077\n"
-                       "[Install]\nWantedBy=default.target\n")
-    except FileExistsError:
-        pass
+    existing = read_unit()
+    repair = existing is not None and ORB_MARKER.is_file() and legacy_unit(existing)
+    if repair or (not UNIT.exists() and not UNIT.is_symlink()):
+        path = str(RUNNER)
+        if any(char in path + str(node) + os.environ["PATH"] for char in "\r\n"):
+            raise ValueError("Orb Codex paths must fit on one line.")
+        # WorkingDirectory accepts a whole path and treats quote characters literally.
+        # ExecStart and Environment use systemd's argument quoting.
+        contents = (
+            "[Unit]\nDescription=Orb Codex background runner\n"
+            "[Service]\nWorkingDirectory=" + path.replace('%', '%%') +
+            "\nExecStart=" + unit_argument(node) + " runner.js\n"
+            "Environment=" + unit_argument("PATH=" + os.environ["PATH"]) +
+            "\nRestart=on-failure\nUMask=0077\n"
+            "[Install]\nWantedBy=default.target\n"
+        )
+        temp = UNIT.with_name("." + SERVICE + "." + str(uuid.uuid4()))
+        try:
+            temp.write_text(contents, encoding="utf-8")
+            if repair:
+                if read_unit() == existing:
+                    temp.replace(UNIT)
+            else:
+                try:
+                    os.link(temp, UNIT)
+                except FileExistsError:
+                    pass
+        finally:
+            temp.unlink(missing_ok=True)
     systemctl("daemon-reload")
     systemctl("enable", SERVICE)
-
 
 
 def emit(data):
@@ -207,7 +246,9 @@ def main():
         emit(dict(projects=catalog(), installed=True))
         return
     if mode == "catalog":
-        emit(dict(projects=catalog(), installed=(RUNNER / "runner.js").is_file()))
+        repair = repair_needed()
+        emit(dict(projects=catalog(), installed=(RUNNER / "runner.js").is_file() and not repair,
+                  repair=repair))
         return
     root = pathlib.Path(req["root"])
     if not root.is_absolute() or not root.is_dir():
@@ -228,7 +269,8 @@ def main():
         raise ValueError("Unsupported project request.")
 
 
-try:
-    main()
-except (OSError, ValueError, KeyError, sqlite3.Error, subprocess.SubprocessError, RuntimeError) as error:
-    emit(dict(error=str(error)))
+if __name__ == "__main__":
+    try:
+        main()
+    except (OSError, ValueError, KeyError, sqlite3.Error, subprocess.SubprocessError, RuntimeError) as error:
+        emit(dict(error=str(error)))

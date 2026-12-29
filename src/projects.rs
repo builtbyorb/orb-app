@@ -103,6 +103,7 @@ struct Saved {
 #[derive(Default)]
 struct Catalog {
     installed: bool,
+    repair: bool,
     stream: Option<Stream>,
     items: Vec<Project>,
     error: Option<String>,
@@ -627,6 +628,7 @@ impl Projects {
                                     entry.error = event["error"].as_str().map(str::to_owned);
                                     if let Some(installed) = event["installed"].as_bool() {
                                         entry.installed = installed;
+                                        entry.repair = event["repair"].as_bool().unwrap_or(false);
                                     }
                                     if let Ok(items) =
                                         serde_json::from_value(event["projects"].clone())
@@ -645,7 +647,12 @@ impl Projects {
                             }
                         }
                         if !entry.installed {
-                            if entry.stream.is_none() && ui.button("Install Orb Codex").clicked() {
+                            let label = if entry.repair {
+                                "Repair Orb Codex"
+                            } else {
+                                "Install Orb Codex"
+                            };
+                            if entry.stream.is_none() && ui.button(label).clicked() {
                                 entry.stream = Stream::open(host, json!({"mode":"install"}));
                                 entry.error = None;
                             }
