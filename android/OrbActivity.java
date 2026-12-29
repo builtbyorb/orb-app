@@ -3,6 +3,8 @@ package io.github.builtbyorb.orb;
 import android.app.NativeActivity;
 import android.app.PendingIntent;
 import android.content.BroadcastReceiver;
+import android.content.ClipData;
+import android.content.ClipboardManager;
 import android.content.Context;
 import android.content.Intent;
 import android.content.pm.PackageInstaller;
@@ -14,6 +16,7 @@ import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
 import android.provider.Settings;
+import android.view.WindowInsets;
 
 import java.io.IOException;
 import java.io.InputStream;
@@ -84,6 +87,30 @@ public final class OrbActivity extends NativeActivity {
         }
         try {
             startActivity(new Intent(Intent.ACTION_VIEW, uri));
+            return true;
+        } catch (RuntimeException error) {
+            return false;
+        }
+    }
+
+    @SuppressWarnings("deprecation")
+    public long systemBarInsets() {
+        WindowInsets insets = getWindow().getDecorView().getRootWindowInsets();
+        if (insets == null) {
+            return 0;
+        }
+        int top = insets.getStableInsetTop();
+        int bottom = insets.getStableInsetBottom();
+        return ((long) top << 32) | (bottom & 0xffffffffL);
+    }
+
+    public boolean copySshPublicKey(String key) {
+        ClipboardManager clipboard = getSystemService(ClipboardManager.class);
+        if (clipboard == null || !key.startsWith("ssh-ed25519 ")) {
+            return false;
+        }
+        try {
+            clipboard.setPrimaryClip(ClipData.newPlainText("Orb SSH public key", key));
             return true;
         } catch (RuntimeException error) {
             return false;

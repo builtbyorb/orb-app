@@ -1,5 +1,7 @@
 #![cfg(target_os = "android")]
 
+mod ssh_identity;
+mod ssh_key_card;
 mod tailnet;
 
 use eframe::egui::{
@@ -19,6 +21,9 @@ const VERSION: &str = env!("CARGO_PKG_VERSION");
 const RELEASES_API: &str = "https://api.github.com/repos/builtbyorb/orb-app/releases/latest";
 const DOWNLOAD_BASE: &str = "https://github.com/builtbyorb/orb-app/releases/download";
 const APK: &str = "Orb-android-arm64.apk";
+const SIDEBAR_ACCENT: Color32 = Color32::from_rgb(255, 193, 142);
+const SIDEBAR_TEXT: Color32 = Color32::from_rgb(231, 228, 232);
+const SIDEBAR_MUTED: Color32 = Color32::from_rgb(160, 156, 167);
 
 #[derive(Deserialize)]
 struct Release {
@@ -108,6 +113,7 @@ struct Orb {
     sidebar_open: bool,
     settings_open: bool,
     tailnet: tailnet::Tailnet,
+    ssh_key: ssh_key_card::SshKeyCard,
     search: String,
 }
 
@@ -148,6 +154,19 @@ impl Orb {
         })
     }
 
+    fn system_bar_insets(&self) -> jni::errors::Result<(f32, f32)> {
+        // AndroidApp keeps the VM and this activity reference alive.
+        let vm = unsafe { jni::JavaVM::from_raw(self.activity.vm_as_ptr().cast()) };
+        let raw = self.activity.activity_as_ptr() as jni::sys::jobject;
+        vm.attach_current_thread(|env| {
+            let activity = unsafe { env.as_cast_raw::<JObject>(&raw)? };
+            let insets = env
+                .call_method(activity, jni_str!("systemBarInsets"), jni_sig!("()J"), &[])?
+                .j()?;
+            Ok(((insets >> 32) as u32 as f32, insets as u32 as f32))
+        })
+    }
+
     fn settings(&mut self, ui: &mut Ui, screen: Rect, safe: Rect) {
         let header = Rect::from_min_max(
             pos2(screen.left(), safe.top()),
@@ -178,7 +197,7 @@ impl Orb {
             18.0,
             Color32::from_gray(if response.hovered() { 44 } else { 32 }),
         );
-        paint_chevron(ui, back.center(), false);
+        paint_chevron(ui, back.center(), false, Color32::from_gray(204));
         if response.clicked()
             || ui.input_mut(|input| {
                 input.consume_key(Modifiers::NONE, Key::Escape)
@@ -201,7 +220,11 @@ impl Orb {
             |ui| {
                 egui::ScrollArea::vertical()
                     .auto_shrink([false, true])
-                    .show(ui, |ui| self.tailnet.show(ui));
+                    .show(ui, |ui| {
+                        self.tailnet.show(ui);
+                        ui.add_space(12.0);
+                        self.ssh_key.show(ui, &self.activity);
+                    });
             },
         );
     }
@@ -209,19 +232,22 @@ impl Orb {
     fn sidebar(&mut self, ui: &mut Ui, screen: Rect, safe: Rect, progress: f32) {
         let width = (screen.width() * 0.77).min(360.0);
         let left = screen.left() - width * (1.0 - progress);
-        let drawer = Rect::from_min_max(
-            pos2(left, screen.top()),
-            pos2(left + width, screen.bottom()),
-        );
+        let drawer = Rect::from_min_max(pos2(left, safe.top()), pos2(left + width, safe.bottom()));
         ui.painter().rect_filled(
-            screen,
+            safe,
             0.0,
-            Color32::from_black_alpha((155.0 * progress) as u8),
+            Color32::from_black_alpha((112.0 * progress) as u8),
         );
         ui.painter()
             .rect_filled(drawer, 0.0, Color32::from_rgb(22, 22, 27));
 
-        let outside = Rect::from_min_max(pos2(drawer.right(), screen.top()), screen.right_bottom());
+        ui.painter().vline(
+            drawer.right(),
+            drawer.y_range(),
+            Stroke::new(1.0, Color32::from_rgb(49, 47, 55)),
+        );
+
+        let outside = Rect::from_min_max(pos2(drawer.right(), safe.top()), safe.right_bottom());
         let search_id = ui.scope_id().with("sidebar-search");
         let back = ui.input_mut(|input| {
             input.consume_key(Modifiers::NONE, Key::Escape)
@@ -242,7 +268,7 @@ impl Orb {
         );
         let collapse = Rect::from_min_size(row.right_top() - vec2(44.0, 0.0), vec2(44.0, 44.0));
         let search = Rect::from_min_max(row.min, pos2(collapse.left() - 9.0, row.bottom()));
-        let accent = Color32::from_rgb(255, 193, 142);
+        let accent = SIDEBAR_ACCENT;
         let focused = ui.memory(|memory| memory.has_focus(search_id));
         ui.painter().rect(
             search,
@@ -265,15 +291,18 @@ impl Orb {
             [lens + vec2(3.5, 3.5), lens + vec2(7.0, 7.0)],
             Stroke::new(1.7, accent),
         );
-        ui.put(
-            Rect::from_min_max(search.min + vec2(34.0, 0.0), search.max - vec2(9.0, 0.0)),
-            TextEdit::singleline(&mut self.search)
-                .id(search_id)
-                .hint_text("Search…")
-                .frame(Frame::NONE)
-                .align(Align2::LEFT_CENTER),
-        );
-        if chevron(ui, collapse, false, "Close sidebar") {
+        ui.scope(|ui| {
+            ui.visuals_mut().weak_text_color = Some(SIDEBAR_MUTED);
+            ui.put(
+                Rect::from_min_max(search.min + vec2(34.0, 0.0), search.max - vec2(9.0, 0.0)),
+                TextEdit::singleline(&mut self.search)
+                    .id(search_id)
+                    .hint_text("Search…")
+                    .frame(Frame::NONE)
+                    .align(Align2::LEFT_CENTER),
+            );
+        });
+        if chevron(ui, collapse, false, "Close sidebar", self.sidebar_open) {
             ui.memory_mut(|memory| memory.surrender_focus(search_id));
             self.sidebar_open = false;
         }
@@ -299,13 +328,23 @@ impl Orb {
             Update::Installing(_) => ("Updating…", false),
             _ => ("Update", true),
         };
+        let (button_rect, _) =
+            ui.allocate_exact_size(vec2(ui.available_width(), 44.0), Sense::hover());
+        let button_ui = UiBuilder::new()
+            .max_rect(button_rect)
+            .layout(Layout::centered_and_justified(egui::Direction::TopDown));
+        let button_ui = if enabled {
+            button_ui
+        } else {
+            button_ui.disabled()
+        };
         let clicked = ui
-            .add_enabled(
-                enabled,
-                Button::new(label)
-                    .min_size(vec2(ui.available_width(), 44.0))
-                    .corner_radius(9.0),
-            )
+            .scope_builder(button_ui, |ui| {
+                ui.add(
+                    Button::new(egui::RichText::new(label).color(SIDEBAR_TEXT)).corner_radius(9.0),
+                )
+            })
+            .inner
             .clicked();
         if clicked {
             let (send, reply) = mpsc::channel();
@@ -328,7 +367,7 @@ impl Orb {
             }
             _ => {}
         }
-        ui.weak(format!("v{VERSION}"));
+        ui.colored_label(SIDEBAR_MUTED, format!("v{VERSION}"));
         ui.add_space(4.0);
         ui.separator();
         if ui.available_height() >= 44.0 {
@@ -343,11 +382,19 @@ impl Orb {
 fn settings_row(ui: &mut Ui) -> bool {
     let (row, response) = ui.allocate_exact_size(vec2(ui.available_width(), 44.0), Sense::click());
     response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, "Settings"));
-    if response.hovered() || response.has_focus() {
-        ui.painter().rect_filled(row, 8.0, Color32::from_gray(35));
+    let pressed = response.is_pointer_button_down_on();
+    let active = response.hovered() || response.has_focus() || pressed;
+    if active {
+        let fill = if pressed {
+            Color32::from_rgb(59, 43, 38)
+        } else {
+            Color32::from_rgb(40, 37, 46)
+        };
+        ui.painter().rect_filled(row, 8.0, fill);
     }
+    let tint = if active { SIDEBAR_ACCENT } else { SIDEBAR_TEXT };
     let center = row.left_center() + vec2(14.0, 0.0);
-    let stroke = Stroke::new(1.5, ui.visuals().text_color());
+    let stroke = Stroke::new(1.5, tint);
     let mut outline = Vec::with_capacity(32);
     for tooth in 0..8 {
         for (offset, radius) in [(-0.30, 7.0), (-0.18, 9.0), (0.18, 9.0), (0.30, 7.0)] {
@@ -363,7 +410,7 @@ fn settings_row(ui: &mut Ui) -> bool {
         Align2::LEFT_CENTER,
         "Settings",
         egui::FontId::proportional(15.0),
-        ui.visuals().text_color(),
+        tint,
     );
     response.clicked()
 }
@@ -408,12 +455,14 @@ impl eframe::App for Orb {
                 let screen = ui.max_rect();
                 let content = self.activity.content_rect();
                 let scale = ui.ctx().pixels_per_point();
-                let top = (content.top as f32 / scale).max(24.0);
-                let bottom = if content.bottom > content.top {
-                    (screen.height() - content.bottom as f32 / scale).max(24.0)
+                let (bar_top, bar_bottom) = self.system_bar_insets().unwrap_or_default();
+                let top = (bar_top.max(content.top as f32) / scale).max(24.0);
+                let content_bottom = if content.bottom > content.top {
+                    screen.height() - content.bottom as f32 / scale
                 } else {
-                    24.0
+                    0.0
                 };
+                let bottom = content_bottom.max(bar_bottom / scale).max(24.0);
                 let safe = Rect::from_min_max(
                     pos2(screen.left(), screen.top() + top),
                     pos2(screen.right(), screen.bottom() - bottom),
@@ -439,7 +488,7 @@ impl eframe::App for Orb {
                 } else {
                     let open =
                         Rect::from_min_size(safe.left_top() + vec2(16.0, 12.0), vec2(44.0, 44.0));
-                    if chevron(ui, open, true, "Open sidebar") {
+                    if chevron(ui, open, true, "Open sidebar", false) {
                         self.sidebar_open = true;
                     }
                 }
@@ -447,25 +496,43 @@ impl eframe::App for Orb {
     }
 }
 
-fn chevron(ui: &mut Ui, rect: Rect, points_right: bool, label: &str) -> bool {
+fn chevron(ui: &mut Ui, rect: Rect, points_right: bool, label: &str, active: bool) -> bool {
     let response = ui.interact(rect, ui.scope_id().with(label), Sense::click());
     response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, label));
-    let fill = if response.hovered() { 44 } else { 34 };
+    let highlighted =
+        response.hovered() || response.has_focus() || response.is_pointer_button_down_on();
+    let (fill, border, icon) = if active {
+        (
+            if highlighted {
+                Color32::from_rgb(65, 46, 40)
+            } else {
+                Color32::from_rgb(50, 38, 35)
+            },
+            Color32::from_rgb(116, 85, 70),
+            SIDEBAR_ACCENT,
+        )
+    } else {
+        (
+            Color32::from_gray(if highlighted { 44 } else { 34 }),
+            Color32::from_gray(58),
+            Color32::from_gray(204),
+        )
+    };
     ui.painter().rect(
         rect,
         10.0,
-        Color32::from_gray(fill),
-        Stroke::new(1.0, Color32::from_gray(58)),
+        fill,
+        Stroke::new(1.0, border),
         StrokeKind::Inside,
     );
-    paint_chevron(ui, rect.center(), points_right);
+    paint_chevron(ui, rect.center(), points_right, icon);
     response.clicked()
 }
 
-fn paint_chevron(ui: &Ui, center: Pos2, points_right: bool) {
+fn paint_chevron(ui: &Ui, center: Pos2, points_right: bool, color: Color32) {
     let direction = if points_right { 1.0 } else { -1.0 };
     let tip = center + vec2(3.0 * direction, 0.0);
-    let stroke = Stroke::new(1.8, Color32::from_gray(204));
+    let stroke = Stroke::new(1.8, color);
     ui.painter()
         .line_segment([center + vec2(-3.0 * direction, -6.0), tip], stroke);
     ui.painter()
@@ -485,6 +552,7 @@ fn android_main(activity: AndroidApp) {
             context.egui_ctx.set_theme(egui::ThemePreference::Dark);
             Ok(Box::new(Orb {
                 tailnet: tailnet::Tailnet::new(&activity),
+                ssh_key: ssh_key_card::SshKeyCard::new(&activity),
                 activity,
                 update: Update::Idle,
                 sidebar_open: false,
