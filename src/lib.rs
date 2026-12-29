@@ -908,6 +908,7 @@ fn sidebar_trigger(ui: &mut Ui, rect: Rect, drawer_visible: bool) -> bool {
 
 enum NavigationIcon {
     Back,
+    Down,
     Menu,
 }
 
@@ -941,7 +942,11 @@ fn navigation_button(
     };
     ui.painter().rect(
         rect,
-        10.0,
+        if matches!(glyph, NavigationIcon::Down) {
+            rect.width() / 2.0
+        } else {
+            10.0
+        },
         fill,
         Stroke::new(1.0, border),
         StrokeKind::Inside,
@@ -955,6 +960,15 @@ fn navigation_button(
                 .line_segment([center + vec2(3.0, -6.0), tip], stroke);
             ui.painter()
                 .line_segment([tip, center + vec2(3.0, 6.0)], stroke);
+        }
+        NavigationIcon::Down => {
+            let tip = center + vec2(0.0, 6.0);
+            ui.painter()
+                .line_segment([center - vec2(0.0, 6.0), tip], stroke);
+            ui.painter()
+                .line_segment([center - vec2(5.0, 0.0), tip], stroke);
+            ui.painter()
+                .line_segment([center + vec2(5.0, 0.0), tip], stroke);
         }
         NavigationIcon::Menu => {
             for y in [-5.0, 0.0, 5.0] {

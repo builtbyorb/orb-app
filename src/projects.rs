@@ -219,6 +219,7 @@ struct Chat {
     paste_requested: bool,
     viewer_wait: Option<(String, Instant)>,
     inventory_requested: bool,
+    jump_to_latest: bool,
     image: Option<(String, egui::TextureHandle)>,
     image_request: Option<(u64, String)>,
     image_work: Option<std::sync::mpsc::Receiver<Result<(String, egui::ColorImage), String>>>,
@@ -254,6 +255,7 @@ impl Chat {
             paste_requested: false,
             viewer_wait: None,
             inventory_requested: false,
+            jump_to_latest: false,
             image: None,
             image_request: None,
             image_work: None,
@@ -1062,7 +1064,8 @@ fn chat_view(
                         row.measured_height = None;
                     }
                 }
-                egui::ScrollArea::vertical()
+                let jump_to_latest = std::mem::take(&mut chat.jump_to_latest);
+                let scroll = egui::ScrollArea::vertical()
                     .id_salt(chat.selected.key())
                     .auto_shrink([false, false])
                     .stick_to_bottom(true)
@@ -1109,7 +1112,26 @@ fn chat_view(
                                 ui.weak(detail);
                             });
                         }
+                        if jump_to_latest {
+                            ui.scroll_to_cursor_animation(
+                                Some(Align::BOTTOM),
+                                egui::style::ScrollAnimation::none(),
+                            );
+                        }
                     });
+                let distance_from_latest = scroll.content_size.y
+                    - scroll.inner_rect.height()
+                    - scroll.state.clamped_offset().y;
+                if distance_from_latest > 24.0 && history.height() >= 60.0 && chat.image.is_none() {
+                    let rect = Rect::from_center_size(
+                        pos2(history.center().x, history.bottom() - 30.0),
+                        vec2(44.0, 44.0),
+                    );
+                    if navigation_button(ui, rect, NavigationIcon::Down, "Jump to latest", false) {
+                        chat.jump_to_latest = true;
+                        ui.request_repaint();
+                    }
+                }
             },
         );
     }
