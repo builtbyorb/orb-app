@@ -8,6 +8,7 @@ import android.content.ClipboardManager;
 import android.content.Context;
 import android.content.Intent;
 import android.content.pm.PackageInstaller;
+import android.graphics.PixelFormat;
 import android.graphics.Rect;
 import android.net.ConnectivityManager;
 import android.net.LinkAddress;
@@ -17,7 +18,18 @@ import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
 import android.provider.Settings;
+import android.text.Editable;
+import android.text.InputType;
+import android.text.TextWatcher;
+import android.util.TypedValue;
+import android.view.Gravity;
+import android.view.MotionEvent;
+import android.view.View;
 import android.view.WindowInsets;
+import android.view.WindowManager;
+import android.view.inputmethod.EditorInfo;
+import android.view.inputmethod.InputMethodManager;
+import android.widget.EditText;
 import android.widget.Toast;
 
 import java.io.IOException;
@@ -25,6 +37,7 @@ import java.io.InputStream;
 import java.io.OutputStream;
 import java.net.URL;
 import java.security.MessageDigest;
+import java.util.concurrent.atomic.AtomicReference;
 import javax.net.ssl.HttpsURLConnection;
 
 public final class OrbActivity extends NativeActivity {
@@ -35,17 +48,27 @@ public final class OrbActivity extends NativeActivity {
     private Runnable afterPermission;
     private boolean resumed;
     private volatile int visibleWindowBottom;
+    private final AtomicReference<String> composerEdit = new AtomicReference<>();
+    private EditText composer;
+    private WindowManager.LayoutParams composerLayout;
+    private String composerKey;
+    private boolean updatingComposer;
 
+    private static native void composerChanged();
     private static native void defaultLink(String info);
     private static ConnectivityManager.NetworkCallback tailnetNetwork;
 
     @Override
     protected void onCreate(Bundle savedState) {
         super.onCreate(savedState);
+        System.loadLibrary("orb_app");
         Rect visibleFrame = new Rect();
         getWindow().getDecorView().getViewTreeObserver().addOnGlobalLayoutListener(() -> {
             getWindow().getDecorView().getWindowVisibleDisplayFrame(visibleFrame);
-            visibleWindowBottom = visibleFrame.bottom;
+            if (visibleWindowBottom != visibleFrame.bottom) {
+                visibleWindowBottom = visibleFrame.bottom;
+                composerChanged();
+            }
         });
         if (tailnetNetwork != null) {
             return;
@@ -142,7 +165,152 @@ public final class OrbActivity extends NativeActivity {
         return copyText("Orb text", text);
     }
 
-    public String readOrbClipboard() {
+    private void createComposer() {
+        composer = new EditText(this);
+        composer.setId(View.generateViewId());
+        composer.setSaveEnabled(false);
+        composer.setBackground(null);
+        composer.setPadding(0, 0, 0, 0);
+        composer.setGravity(Gravity.TOP | Gravity.START);
+        composer.setTextColor(0xffe7e4e8);
+        composer.setHintTextColor(0xff86838a);
+        composer.setHint("Ask Codex…");
+        composer.setInputType(InputType.TYPE_CLASS_TEXT
+                | InputType.TYPE_TEXT_FLAG_MULTI_LINE | InputType.TYPE_TEXT_FLAG_CAP_SENTENCES);
+        composer.setImeOptions(EditorInfo.IME_FLAG_NO_EXTRACT_UI | EditorInfo.IME_ACTION_NONE);
+        composer.addTextChangedListener(new TextWatcher() {
+            @Override public void beforeTextChanged(CharSequence text, int start, int count, int after) {}
+            @Override public void onTextChanged(CharSequence text, int start, int before, int count) {}
+            @Override public void afterTextChanged(Editable text) {
+                if (!updatingComposer && composerKey != null) {
+                    composerEdit.set(composerKey + "\n" + text.toString());
+                    composerChanged();
+                }
+            }
+        });
+        composer.setOnTouchListener((view, event) -> {
+            if (event.getActionMasked() == MotionEvent.ACTION_DOWN
+                    && (composerLayout.flags & WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE) != 0) {
+                composerLayout.flags &= ~WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE;
+                getWindowManager().updateViewLayout(composer, composerLayout);
+                composer.requestFocus();
+            }
+            return false;
+        });
+        composer.getViewTreeObserver().addOnWindowFocusChangeListener(hasFocus -> {
+            if (hasFocus && composer.hasFocus()) {
+                composer.post(() -> {
+                    InputMethodManager ime = getSystemService(InputMethodManager.class);
+                    if (composer != null && composer.hasWindowFocus() && composer.hasFocus() && ime != null) {
+                        ime.showSoftInput(composer, InputMethodManager.SHOW_IMPLICIT);
+                    }
+                });
+            }
+        });
+    }
+
+    public String takeOrbComposerEdit() {
+        return composerEdit.getAndSet(null);
+    }
+
+    public void showOrbComposer(String key, String previous, String text,
+                                int x, int y, int width, int height, int fontSize, boolean covered) {
+        runOnUiThread(() -> {
+            if (isFinishing() || isDestroyed()) {
+                return;
+            }
+            if (composer == null) {
+                createComposer();
+            }
+            boolean changedProject = !key.equals(composerKey);
+            if (changedProject || (previous.contentEquals(composer.getText()) && !text.contentEquals(previous))) {
+                updatingComposer = true;
+                try {
+                    composer.setText(text);
+                    composer.setSelection(composer.length());
+                } finally {
+                    updatingComposer = false;
+                }
+            }
+            composerKey = key;
+            if (Math.round(composer.getTextSize()) != fontSize) {
+                composer.setTextSize(TypedValue.COMPLEX_UNIT_PX, fontSize);
+            }
+            // NativeActivity renders egui directly to its surface. A panel gives the
+            // editor its own surface while keeping it attached to Orb's window.
+            composer.setAlpha(covered ? 0f : 1f);
+            int touchFlag = WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE;
+            if (composerLayout == null) {
+                composerLayout = new WindowManager.LayoutParams(width, height, x, y,
+                        WindowManager.LayoutParams.TYPE_APPLICATION_PANEL,
+                        WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN
+                                | WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL
+                                | WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE
+                                | (covered ? touchFlag : 0),
+                        PixelFormat.TRANSLUCENT);
+                composerLayout.gravity = Gravity.TOP | Gravity.LEFT;
+                composerLayout.token = getWindow().getDecorView().getWindowToken();
+                composerLayout.softInputMode = WindowManager.LayoutParams.SOFT_INPUT_ADJUST_NOTHING;
+                composerLayout.setTitle("Orb composer");
+                getWindowManager().addView(composer, composerLayout);
+            } else if (composerLayout.x != x || composerLayout.y != y
+                    || composerLayout.width != width || composerLayout.height != height
+                    || ((composerLayout.flags & touchFlag) != 0) != covered) {
+                composerLayout.flags = (composerLayout.flags & ~touchFlag) | (covered ? touchFlag : 0);
+                composerLayout.x = x;
+                composerLayout.y = y;
+                composerLayout.width = width;
+                composerLayout.height = height;
+                getWindowManager().updateViewLayout(composer, composerLayout);
+            }
+        });
+    }
+
+    @Override
+    protected void onDestroy() {
+        hideOrbComposer();
+        super.onDestroy();
+    }
+
+    public void hideOrbComposer() {
+        runOnUiThread(() -> {
+            if (composer == null) {
+                return;
+            }
+            if (composer.hasFocus()) {
+                InputMethodManager ime = getSystemService(InputMethodManager.class);
+                if (ime != null) {
+                    ime.hideSoftInputFromWindow(composer.getWindowToken(), 0);
+                }
+                composer.clearFocus();
+            }
+            getWindowManager().removeViewImmediate(composer);
+            composer = null;
+            composerLayout = null;
+            composerKey = null;
+        });
+    }
+
+    public void pasteOrbComposer(String key) {
+        runOnUiThread(() -> {
+            if (composer == null || !key.equals(composerKey)) {
+                return;
+            }
+            String text = readOrbClipboard();
+            if (text == null || text.isEmpty()) {
+                Toast.makeText(this, "Clipboard has no text.", Toast.LENGTH_SHORT).show();
+                return;
+            }
+            int start = composer.getSelectionStart();
+            int end = composer.getSelectionEnd();
+            if (start < 0 || end < 0) {
+                start = end = composer.length();
+            }
+            composer.getText().replace(Math.min(start, end), Math.max(start, end), text.replace("\r\n", "\n"));
+        });
+    }
+
+    private String readOrbClipboard() {
         ClipboardManager clipboard = getSystemService(ClipboardManager.class);
         if (clipboard == null) {
             return null;

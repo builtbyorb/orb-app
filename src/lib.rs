@@ -1,5 +1,6 @@
 #![cfg(target_os = "android")]
 
+mod composer_input;
 mod desktops;
 mod projects;
 mod servers;
@@ -33,28 +34,6 @@ const APK: &str = "Orb-android-arm64.apk";
 const SIDEBAR_ACCENT: Color32 = Color32::from_rgb(255, 193, 142);
 const SIDEBAR_TEXT: Color32 = Color32::from_rgb(231, 228, 232);
 const SIDEBAR_MUTED: Color32 = Color32::from_rgb(160, 156, 167);
-
-fn android_clipboard_text(activity: &AndroidApp) -> jni::errors::Result<Option<String>> {
-    let vm = unsafe { jni::JavaVM::from_raw(activity.vm_as_ptr().cast()) };
-    let raw = activity.activity_as_ptr() as jni::sys::jobject;
-    vm.attach_current_thread(|env| {
-        let activity = unsafe { env.as_cast_raw::<JObject>(&raw)? };
-        let value = env
-            .call_method(
-                activity,
-                jni_str!("readOrbClipboard"),
-                jni_sig!("()Ljava/lang/String;"),
-                &[],
-            )?
-            .l()?;
-        if value.is_null() {
-            return Ok(None);
-        }
-        env.cast_local::<JString>(value)?
-            .try_to_string(env)
-            .map(Some)
-    })
-}
 
 fn install_android_fonts(ctx: &egui::Context) {
     use egui::epaint::text::{FontInsert, FontPriority, InsertFontFamily};
@@ -447,7 +426,6 @@ impl Orb {
                 &mut self.sidebar_open,
                 &mut self.desktops,
                 &self.servers.connected_hosts(),
-                &self.activity,
             );
             return;
         }
@@ -825,6 +803,7 @@ impl eframe::App for Orb {
             self.page != Page::Home || self.servers.has_connections(),
         );
         self.servers.tick(ui.ctx(), self.tailnet.connected());
+        self.projects.begin_composer_frame(&self.activity);
         self.projects
             .poll(ui.ctx(), &self.servers, *self.tailnet.state());
 
@@ -889,6 +868,8 @@ impl eframe::App for Orb {
                     self.sidebar(ui, screen, safe, progress);
                 }
             });
+        self.projects
+            .finish_composer_frame(ui.ctx(), &self.activity);
         self.remember_page();
     }
 
@@ -996,6 +977,7 @@ fn android_main(activity: AndroidApp) {
         options,
         Box::new(move |context| {
             context.egui_ctx.set_theme(egui::ThemePreference::Dark);
+            composer_input::install(&context.egui_ctx);
             install_android_fonts(&context.egui_ctx);
             install_copy_icon(&context.egui_ctx);
             let page_path = activity

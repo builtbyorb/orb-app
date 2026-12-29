@@ -15,6 +15,7 @@ use std::{
     path::PathBuf,
     time::{Duration, Instant},
 };
+use winit::platform::android::activity::AndroidApp;
 
 #[link(name = "orbts")]
 unsafe extern "C" {
@@ -215,9 +216,7 @@ struct Chat {
     pending: Option<(u64, String)>,
     attempt: Option<(String, bool, String)>,
     choosing_model: bool,
-    keep_draft_focus: bool,
     paste_requested: bool,
-    clipboard_empty_until: Option<Instant>,
     viewer_wait: Option<(String, Instant)>,
     inventory_requested: bool,
     image: Option<(String, egui::TextureHandle)>,
@@ -252,9 +251,7 @@ impl Chat {
             pending: None,
             attempt: None,
             choosing_model: false,
-            keep_draft_focus: false,
             paste_requested: false,
-            clipboard_empty_until: None,
             viewer_wait: None,
             inventory_requested: false,
             image: None,
@@ -576,6 +573,8 @@ pub(super) struct Projects {
     chat: Option<Chat>,
     folder: Option<(String, String, Option<Stream>)>,
     save_error: bool,
+    composer: crate::composer_input::NativeComposer,
+    composer_rect: Option<(Rect, bool)>,
 }
 
 impl Projects {
@@ -594,6 +593,47 @@ impl Projects {
             catalog: BTreeMap::new(),
             folder: None,
             save_error: false,
+            composer: crate::composer_input::NativeComposer::default(),
+            composer_rect: None,
+        }
+    }
+
+    pub fn begin_composer_frame(&mut self, activity: &AndroidApp) {
+        self.composer_rect = None;
+        if let Ok(Some((key, text))) = self.composer.take_edit(activity) {
+            let draft = self.saved.drafts.entry(key).or_default();
+            if draft.text != text {
+                draft.text = text;
+                self.save();
+            }
+        }
+    }
+
+    pub fn finish_composer_frame(&mut self, ctx: &egui::Context, activity: &AndroidApp) {
+        let result = if let Some((rect, covered)) = self.composer_rect
+            && let Some(chat) = &mut self.chat
+        {
+            let key = chat.selected.key();
+            let text = &self.saved.drafts[&key].text;
+            let paste = std::mem::take(&mut chat.paste_requested);
+            let font_size = egui::TextStyle::Body
+                .resolve(&ctx.style_of(ctx.theme()))
+                .size;
+            self.composer.show(
+                activity,
+                &key,
+                text,
+                rect,
+                ctx.pixels_per_point(),
+                font_size,
+                paste,
+                covered,
+            )
+        } else {
+            self.composer.hide(activity)
+        };
+        if let Err(error) = result {
+            eprintln!("Orb couldn’t update the Android composer: {error}");
         }
     }
 
@@ -652,7 +692,6 @@ impl Projects {
         sidebar: &mut bool,
         desktops: &mut desktops::Desktops,
         hosts: &[(String, String)],
-        activity: &winit::platform::android::activity::AndroidApp,
     ) {
         let header = Rect::from_min_size(safe.min, vec2(safe.width(), 49.0));
         ui.painter()
@@ -697,7 +736,7 @@ impl Projects {
                 UiBuilder::new()
                     .max_rect(body)
                     .layout(Layout::top_down(Align::Min)),
-                |ui| chat_view(ui, chat, draft, self.save_error, activity),
+                |ui| chat_view(ui, chat, draft, self.save_error, &mut self.composer_rect),
             );
             if *draft != before {
                 self.save();
@@ -952,7 +991,7 @@ fn chat_view(
     chat: &mut Chat,
     draft: &mut Draft,
     save_error: bool,
-    activity: &winit::platform::android::activity::AndroidApp,
+    composer_rect: &mut Option<(Rect, bool)>,
 ) {
     let bounds = ui.max_rect();
     let (status, detail, busy) = chat_status(chat);
@@ -1110,73 +1149,27 @@ fn chat_view(
                 .inner_margin(8)
                 .show(ui, |ui| {
                     ui.set_width(ui.available_width());
-                    let draft_id = ui.make_persistent_id(("draft", chat.selected.key()));
-                    let was_editing = ui.memory(|memory| memory.has_focus(draft_id));
-                    let shortcut_paste = was_editing
-                        && ui.input_mut(|input| {
-                            let before = input.events.len();
-                            input
-                                .events
-                                .retain(|event| !matches!(event, egui::Event::Paste(_)));
-                            before != input.events.len()
-                        });
-                    if std::mem::take(&mut chat.paste_requested) || shortcut_paste {
-                        if let Some(text) = crate::android_clipboard_text(activity)
-                            .ok()
-                            .flatten()
-                            .filter(|text| !text.is_empty())
-                        {
-                            ui.memory_mut(|memory| memory.request_focus(draft_id));
-                            ui.input_mut(|input| {
-                                input
-                                    .events
-                                    .push(egui::Event::Paste(text.replace("\r\n", "\n")))
-                            });
-                            chat.clipboard_empty_until = None;
-                        } else {
-                            chat.clipboard_empty_until =
-                                Some(Instant::now() + Duration::from_secs(2));
-                            ui.ctx().request_repaint_after(Duration::from_secs(2));
-                        }
-                    }
                     ui.horizontal_top(|ui| {
-                        let empty = chat
-                            .clipboard_empty_until
-                            .is_some_and(|until| Instant::now() < until);
-                        let paste_width = if empty { 69.0 } else { 44.0 };
+                        let paste_width = 44.0;
                         let text_width =
                             (ui.available_width() - paste_width - ui.spacing().item_spacing.x)
                                 .max(1.0);
-                        egui::ScrollArea::vertical()
-                            .id_salt("composer-draft")
-                            .max_width(text_width)
-                            .max_height(editor_height)
-                            .min_scrolled_height(0.0)
-                            .auto_shrink([false, false])
-                            .show(ui, |ui| {
-                                ui.add(
-                                    egui::TextEdit::multiline(&mut draft.text)
-                                        .id(draft_id)
-                                        .hint_text("Ask Codex…")
-                                        .frame(Frame::NONE)
-                                        .desired_width(ui.available_width())
-                                        .desired_rows(1),
-                                );
-                            });
+                        let (rect, _) = ui.allocate_exact_size(
+                            vec2(text_width, editor_height),
+                            egui::Sense::hover(),
+                        );
+                        if ui.is_enabled() && chat.image.is_none() {
+                            *composer_rect = Some((rect, false));
+                        }
                         if ui
                             .add_sized(
                                 [paste_width, 24.0],
-                                Button::new(
-                                    RichText::new(if empty { "No text copied" } else { "Paste" })
-                                        .small(),
-                                ),
+                                Button::new(RichText::new("Paste").small()),
                             )
                             .on_hover_text("Paste from Android clipboard")
                             .clicked()
                         {
                             chat.paste_requested = true;
-                            ui.memory_mut(|memory| memory.request_focus(draft_id));
-                            ui.ctx().request_repaint();
                         }
                     });
                     let ready =
@@ -1230,13 +1223,8 @@ fn chat_view(
                             toolbar_height,
                             bar.top(),
                         );
-                        let menu_open = permissions_open || settings_open;
-                        if menu_open && was_editing {
-                            chat.keep_draft_focus = true;
-                        }
-                        if chat.keep_draft_focus {
-                            ui.memory_mut(|memory| memory.request_focus(draft_id));
-                            chat.keep_draft_focus = menu_open;
+                        if let Some((_, covered)) = composer_rect {
+                            *covered = permissions_open || settings_open;
                         }
                         let send_text = if chat.running { "Queue" } else { "Send" };
                         if ui
