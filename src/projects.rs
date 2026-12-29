@@ -84,6 +84,26 @@ impl Selection {
     }
 }
 
+#[derive(Clone, Copy, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+enum Permission {
+    Workspace,
+    Full,
+    #[default]
+    #[serde(rename = "read", other)]
+    Read,
+}
+
+impl Permission {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Read => "Read only",
+            Self::Workspace => "Workspace",
+            Self::Full => "Full access",
+        }
+    }
+}
+
 #[derive(Clone, Default, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(default)]
 struct Draft {
@@ -91,6 +111,7 @@ struct Draft {
     model: String,
     effort: String,
     desktop: Option<String>,
+    permission: Permission,
 }
 
 #[derive(Default, Deserialize, Serialize)]
@@ -187,14 +208,12 @@ struct Chat {
     turn: Option<String>,
     queue: Vec<Message>,
     markdown: egui_commonmark::CommonMarkCache,
-    clipboard: Option<String>,
     joined: bool,
     error: Option<String>,
     retry_at: Instant,
     seq: u64,
     pending: Option<(u64, String)>,
     attempt: Option<(String, bool, String)>,
-    permission: &'static str,
     choosing_model: bool,
     keep_draft_focus: bool,
     viewer_wait: Option<(String, Instant)>,
@@ -224,14 +243,12 @@ impl Chat {
             turn: None,
             queue: Vec::new(),
             markdown: egui_commonmark::CommonMarkCache::default(),
-            clipboard: None,
             joined: false,
             error: None,
             retry_at: Instant::now(),
             seq: 1,
             pending: None,
             attempt: None,
-            permission: "read",
             choosing_model: false,
             keep_draft_focus: false,
             viewer_wait: None,
@@ -300,9 +317,9 @@ impl Chat {
             "op":"submit", "steer":steer, "turn":self.turn,
             "job":{"item":{"id":id,"text":draft.text,"files":[],"refs":[],
                     "settings":{"model": nonempty(&draft.model),"effort":nonempty(&draft.effort),
-                                "permission":self.permission}},
+                                "permission":draft.permission}},
                 "desktop":draft.desktop,
-                "orbDesktop":self.permission == "full" && draft.desktop.is_some(),
+                "orbDesktop":draft.permission == Permission::Full && draft.desktop.is_some(),
                 "input":[{"type":"text","text":draft.text,"text_elements":[]}]}
         });
         if let Some(seq) = self.send(request) {
@@ -506,7 +523,7 @@ impl Chat {
         let desktop = draft.desktop.as_deref();
         if event["tool"] == "pip_desktop"
             && event["permission"] == "full"
-            && self.permission == "full"
+            && draft.permission == Permission::Full
             && self.tool.is_none()
             && desktop.is_some()
             && desktop == event["desktop"].as_str()
@@ -574,10 +591,6 @@ impl Projects {
             folder: None,
             save_error: false,
         }
-    }
-
-    pub fn take_copy(&mut self) -> Option<String> {
-        self.chat.as_mut()?.clipboard.take()
     }
 
     fn save(&mut self) {
@@ -902,7 +915,7 @@ fn desktop_selector(
         });
     if target != draft.desktop {
         draft.desktop = target;
-        chat.permission = "read";
+        draft.permission = Permission::Read;
         chat.viewer_wait = None;
     } else if open && let Some(item) = selected {
         if item.state == "running" || desktops::request(host, &json!({"op":"start","id":item.id})) {
@@ -1134,7 +1147,8 @@ fn chat_view(ui: &mut Ui, chat: &mut Chat, draft: &mut Draft, save_error: bool) 
                         let permissions = ui
                             .add_sized(
                                 [permission_width, toolbar_height],
-                                Button::new(permission_label(chat.permission)).truncate(),
+                                Button::new(RichText::new(draft.permission.label()).size(12.0))
+                                    .truncate(),
                             )
                             .on_hover_text("Permissions");
                         let permissions_open = composer_popup(
@@ -1143,7 +1157,7 @@ fn chat_view(ui: &mut Ui, chat: &mut Chat, draft: &mut Draft, save_error: bool) 
                             room.min(255.0),
                             egui::RectAlign::TOP_START,
                             bar.top(),
-                            |ui| composer_permissions(ui, chat),
+                            |ui| composer_permissions(ui, &mut draft.permission),
                         );
                         let settings_open = composer_models(
                             ui,
@@ -1289,7 +1303,7 @@ fn render_visible_messages(
         }
         let start = ui.next_widget_position().y;
         ui.push_id(egui::Id::unique(&row.id), |ui| {
-            message_row(ui, row, &mut chat.markdown, &mut chat.clipboard);
+            message_row(ui, row, &mut chat.markdown);
             for file in row.files.iter().flatten() {
                 if file.worker
                     && file
@@ -1482,45 +1496,30 @@ fn reasoning_label(effort: &str) -> String {
     })
 }
 
-fn permission_label(permission: &str) -> &'static str {
-    match permission {
-        "full" => "Full access",
-        "workspace" => "Workspace",
-        _ => "Read only",
-    }
-}
-
-fn composer_permissions(ui: &mut Ui, chat: &mut Chat) {
+fn composer_permissions(ui: &mut Ui, permission: &mut Permission) {
     ui.strong("Permissions");
     for (mode, detail) in [
-        ("read", "Inspect project files with a read-only sandbox."),
         (
-            "workspace",
+            Permission::Read,
+            "Inspect project files with a read-only sandbox.",
+        ),
+        (
+            Permission::Workspace,
             "Edit project files and run commands in the workspace sandbox.",
         ),
         (
-            "full",
+            Permission::Full,
             "Run unrestricted commands on the host and control the selected desktop.",
         ),
     ] {
-        if menu_choice(
-            ui,
-            permission_label(mode),
-            Some(detail),
-            chat.permission == mode,
-        ) {
-            chat.permission = mode;
+        if menu_choice(ui, mode.label(), Some(detail), *permission == mode) {
+            *permission = mode;
             ui.close();
         }
     }
 }
 
-fn message_row(
-    ui: &mut Ui,
-    row: &mut Message,
-    markdown: &mut egui_commonmark::CommonMarkCache,
-    clipboard: &mut Option<String>,
-) {
+fn message_row(ui: &mut Ui, row: &mut Message, markdown: &mut egui_commonmark::CommonMarkCache) {
     if row.role == "tool" {
         egui::collapsing_header::CollapsingState::load_with_default_open(
             ui.ctx(),
@@ -1570,17 +1569,19 @@ fn message_row(
                     let source = row
                         .formatted
                         .get_or_insert_with(|| prepare_markdown(&row.text).into_owned());
-                    ui.vertical(|ui| responsive_markdown(ui, markdown, source))
-                        .response
-                        .context_menu(|ui| copy_row(ui, row, clipboard));
+                    ui.vertical(|ui| responsive_markdown(ui, markdown, source));
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        copy_button(ui, "Copy message", &row.text);
+                    });
                     return;
                 }
                 ui.add(
                     egui::Label::new(RichText::new(&row.text).color(color))
+                        .halign(Align::Min)
                         .wrap()
                         .selectable(true),
                 )
-                .context_menu(|ui| copy_row(ui, row, clipboard));
+                .context_menu(|ui| copy_row(ui, row));
             });
     });
     ui.add_space(4.0);
@@ -1598,9 +1599,39 @@ fn responsive_markdown(ui: &mut Ui, markdown: &mut egui_commonmark::CommonMarkCa
         .collect::<Vec<_>>();
     let mut events = parser.into_offset_iter();
     let mut from = 0;
+    let mut nesting = 0usize;
     while let Some((event, span)) = events.next() {
-        if !matches!(event, Event::Start(Tag::Table(_))) {
-            continue;
+        match event {
+            Event::Start(Tag::CodeBlock(kind)) if nesting == 0 => {
+                render_markdown(ui, markdown, &source[from..span.start], &references);
+                let language = match &kind {
+                    pulldown_cmark::CodeBlockKind::Fenced(info) => {
+                        info.split_whitespace().next().unwrap_or_default()
+                    }
+                    pulldown_cmark::CodeBlockKind::Indented => "",
+                };
+                let mut code = String::new();
+                for (event, _) in events.by_ref() {
+                    match event {
+                        Event::Text(text) => code.push_str(&text),
+                        Event::End(TagEnd::CodeBlock) => break,
+                        _ => {}
+                    }
+                }
+                render_code_block(ui, language, &code);
+                from = span.end;
+                continue;
+            }
+            Event::Start(Tag::Table(_)) => {}
+            Event::Start(_) => {
+                nesting += 1;
+                continue;
+            }
+            Event::End(_) => {
+                nesting = nesting.saturating_sub(1);
+                continue;
+            }
+            _ => continue,
         }
         render_markdown(ui, markdown, &source[from..span.start], &references);
         let mut headings = Vec::new();
@@ -1757,9 +1788,55 @@ fn render_markdown(
     }
 }
 
-fn copy_row(ui: &mut Ui, row: &Message, clipboard: &mut Option<String>) {
+fn render_code_block(ui: &mut Ui, language: &str, code: &str) {
+    use egui_extras::syntax_highlighting::{CodeTheme, highlight};
+    let code = code.strip_suffix('\n').unwrap_or(code);
+    Frame::new()
+        .fill(ui.visuals().extreme_bg_color)
+        .stroke(ui.visuals().widgets.noninteractive.bg_stroke)
+        .corner_radius(8)
+        .inner_margin(8)
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal(|ui| {
+                ui.weak(if language.is_empty() {
+                    "Code"
+                } else {
+                    language
+                });
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    copy_button(ui, "Copy code", code);
+                });
+            });
+            let theme = CodeTheme::from_style(ui.style());
+            let job = highlight(ui.ctx(), ui.style(), &theme, code, language);
+            ui.add(egui::Label::new(job).wrap().selectable(true));
+        });
+}
+
+fn copy_button(ui: &mut Ui, label: &str, text: &str) {
+    let id = ui.next_auto_id().with("copied");
+    let now = ui.input(|input| input.time);
+    let copied = ui
+        .data(|data| data.get_temp::<f64>(id))
+        .is_some_and(|until| now < until);
+    let response = ui
+        .add_sized(
+            [30.0, 30.0],
+            Button::new(if copied { "✔" } else { "🗐" }).frame(false),
+        )
+        .on_hover_text(if copied { "Copied" } else { label });
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, label));
+    if response.clicked() {
+        ui.copy_text(text.to_owned());
+        ui.data_mut(|data| data.insert_temp(id, now + 1.2));
+        ui.ctx().request_repaint_after(Duration::from_millis(1200));
+    }
+}
+
+fn copy_row(ui: &mut Ui, row: &Message) {
     if ui.button("Copy message").clicked() {
-        *clipboard = Some(row.text.clone());
+        ui.copy_text(row.text.clone());
         ui.close();
     }
 }

@@ -18,6 +18,7 @@ import android.os.Build;
 import android.os.Bundle;
 import android.provider.Settings;
 import android.view.WindowInsets;
+import android.widget.Toast;
 
 import java.io.IOException;
 import java.io.InputStream;
@@ -100,6 +101,24 @@ public final class OrbActivity extends NativeActivity {
         }
     }
 
+    public void openOrbLink(String url) {
+        runOnUiThread(() -> {
+            Uri uri = Uri.parse(url).normalizeScheme();
+            String scheme = uri.getScheme();
+            String host = uri.getHost();
+            if ((!"https".equals(scheme) && !"http".equals(scheme))
+                    || host == null || host.isEmpty()) {
+                Toast.makeText(this, "This link is not a web address.", Toast.LENGTH_SHORT).show();
+                return;
+            }
+            try {
+                startActivity(new Intent(Intent.ACTION_VIEW, uri).addCategory(Intent.CATEGORY_BROWSABLE));
+            } catch (RuntimeException error) {
+                Toast.makeText(this, "Android couldn’t open this link.", Toast.LENGTH_SHORT).show();
+            }
+        });
+    }
+
     @SuppressWarnings("deprecation")
     public long systemBarInsets() {
         WindowInsets insets = getWindow().getDecorView().getRootWindowInsets();
@@ -119,8 +138,8 @@ public final class OrbActivity extends NativeActivity {
         return key.startsWith("ssh-ed25519 ") && copyText("Orb SSH public key", key);
     }
 
-    public boolean copyChatMessage(String text) {
-        return copyText("Orb chat message", text);
+    public boolean copyOrbText(String text) {
+        return copyText("Orb text", text);
     }
 
     private boolean copyText(String label, String text) {

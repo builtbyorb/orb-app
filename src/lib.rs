@@ -58,6 +58,53 @@ fn install_android_fonts(ctx: &egui::Context) {
     }
 }
 
+fn install_copy_icon(ctx: &egui::Context) {
+    use egui::epaint::text::{FontPriority, GlyphBitmap, GlyphRasterizer, RasterizedGlyph};
+
+    // CommonMark uses U+1F5D0, which is missing from some Android system fonts.
+    ctx.add_glyph_rasterizer(
+        GlyphRasterizer::new("orb-copy-icon", |request| {
+            if request.cluster != "🗐" {
+                return None;
+            }
+            let outline = [
+                "....######..",
+                "....#....#..",
+                "....#....#..",
+                "#######..#..",
+                "#.....#..#..",
+                "#.....####..",
+                "#.....#.....",
+                "#.....#.....",
+                "#.....#.....",
+                "#######.....",
+            ];
+            let width = request.font_size_px.round().max(10.0) as usize;
+            let height = width * outline.len() / outline[0].len();
+            let pixels = (0..height)
+                .flat_map(|y| (0..width).map(move |x| (x, y)))
+                .map(|(x, y)| {
+                    let row = outline[y * outline.len() / height].as_bytes();
+                    if row[x * row.len() / width] == b'#' {
+                        Color32::WHITE
+                    } else {
+                        Color32::TRANSPARENT
+                    }
+                })
+                .collect();
+            Some(RasterizedGlyph {
+                bitmap: GlyphBitmap {
+                    image: egui::ColorImage::new([width, height], pixels),
+                    offset_px: vec2(0.0, -(height as f32)),
+                    is_color: false,
+                },
+                advance_px: width as f32,
+            })
+        })
+        .with_priority(FontPriority::Highest),
+    );
+}
+
 #[derive(Deserialize)]
 struct Release {
     tag_name: String,
@@ -203,7 +250,7 @@ impl Orb {
         }
     }
 
-    fn copy_chat_message(&self, text: &str) -> jni::errors::Result<bool> {
+    fn copy_to_android(&self, text: &str) -> jni::errors::Result<bool> {
         let vm = unsafe { jni::JavaVM::from_raw(self.activity.vm_as_ptr().cast()) };
         let raw = self.activity.activity_as_ptr() as jni::sys::jobject;
         vm.attach_current_thread(|env| {
@@ -211,11 +258,27 @@ impl Orb {
             let text = env.new_string(text)?;
             env.call_method(
                 activity,
-                jni_str!("copyChatMessage"),
+                jni_str!("copyOrbText"),
                 jni_sig!("(Ljava/lang/String;)Z"),
                 &[(&text).into()],
             )?
             .z()
+        })
+    }
+
+    fn open_android_link(&self, url: &str) -> jni::errors::Result<()> {
+        let vm = unsafe { jni::JavaVM::from_raw(self.activity.vm_as_ptr().cast()) };
+        let raw = self.activity.activity_as_ptr() as jni::sys::jobject;
+        vm.attach_current_thread(|env| {
+            let activity = unsafe { env.as_cast_raw::<JObject>(&raw)? };
+            let url = env.new_string(url)?;
+            env.call_method(
+                activity,
+                jni_str!("openOrbLink"),
+                jni_sig!("(Ljava/lang/String;)V"),
+                &[(&url).into()],
+            )?
+            .v()
         })
     }
 
@@ -803,12 +866,35 @@ impl eframe::App for Orb {
                     self.sidebar(ui, screen, safe, progress);
                 }
             });
-        if let Some(text) = self.projects.take_copy()
-            && !self.copy_chat_message(&text).unwrap_or(false)
-        {
-            ui.ctx().copy_text(text);
-        }
         self.remember_page();
+    }
+
+    fn output_hook(&mut self, _: &egui::Context, output: &mut egui::FullOutput) {
+        // Winit keeps a separate clipboard on Android. Mirror egui's text copy commands
+        // to the system clipboard while keeping the original commands for in-app paste.
+        if let Some(text) = output
+            .platform_output
+            .commands
+            .iter()
+            .rev()
+            .find_map(|command| match command {
+                egui::OutputCommand::CopyText(text) => Some(text),
+                _ => None,
+            })
+        {
+            let _ = self.copy_to_android(text);
+        }
+        // Send web links to Android's resolver instead of the desktop browser handler.
+        output.platform_output.commands.retain(|command| {
+            if let egui::OutputCommand::OpenUrl(link) = command {
+                if let Err(error) = self.open_android_link(&link.url) {
+                    eprintln!("Orb could not hand a link to Android: {error}");
+                }
+                false
+            } else {
+                true
+            }
+        });
     }
 }
 
@@ -888,6 +974,7 @@ fn android_main(activity: AndroidApp) {
         Box::new(move |context| {
             context.egui_ctx.set_theme(egui::ThemePreference::Dark);
             install_android_fonts(&context.egui_ctx);
+            install_copy_icon(&context.egui_ctx);
             let page_path = activity
                 .internal_data_path()
                 .map(|root| root.join("last-page.json"));
