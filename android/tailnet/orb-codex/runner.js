@@ -106,6 +106,34 @@ function user(item, steered = false) {
     steered,
   };
 }
+async function continueGoal(client, settings, event, remember, canContinue) {
+  let lastUsage;
+  let unchanged = 0;
+  while (canContinue()) {
+    let response;
+    try {
+      response = await client.call("thread/goal/get", { threadId: client.thread });
+    } catch (error) {
+      if (/method not found|unknown (?:method|request)|not implemented|goals? (?:is|are) disabled/i.test(error.message))
+        return;
+      throw error;
+    }
+    const goal = response?.goal;
+    if (goal?.status !== "active" || !canContinue()) return;
+    // Avoid a tight loop if the server reports successful turns without recording work.
+    const usage = JSON.stringify([goal.createdAt, goal.tokensUsed, goal.timeUsedSeconds]);
+    unchanged = usage === lastUsage ? unchanged + 1 : 0;
+    if (unchanged >= 3)
+      throw Error("Goal continuation stopped after three turns without recorded work. The goal is still active.");
+    lastUsage = usage;
+    await client.start(client.thread, settings, [{
+      type: "text",
+      text: "Continue working toward the active thread goal. Verify the requested outcome before marking the goal complete. If a genuine blocker prevents further progress, report it and use the goal's blocked state when applicable.",
+      text_elements: [],
+    }], event, remember);
+  }
+}
+
 async function pump(pid) {
   const p = project(pid);
   if (!p || workers.has(pid) || p.paused) return;
@@ -145,16 +173,17 @@ async function pump(pid) {
     () => notify(pid),
   );
   try {
-    await client.start(
-      p.thread || undefined,
-      { ...item.settings, desktop },
-      input,
-      stream.event,
-      async (thread) => {
-        stmt("UPDATE projects SET thread=? WHERE pid=?").run(thread, pid);
-        notify(pid);
-      },
-    );
+    const settings = { ...item.settings, desktop };
+    const remember = async (thread) => {
+      stmt("UPDATE projects SET thread=? WHERE pid=?").run(thread, pid);
+      notify(pid);
+    };
+    await client.start(p.thread || undefined, settings, input, stream.event, remember);
+    const canContinue = () => {
+      const current = project(pid);
+      return workers.get(pid) === running && current && !current.paused && !pending(pid).length;
+    };
+    await continueGoal(client, settings, stream.event, remember, canContinue);
   } catch (e) {
     running.error = e.message;
   } finally {
