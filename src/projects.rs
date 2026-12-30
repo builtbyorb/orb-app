@@ -166,10 +166,24 @@ struct Catalog {
     items: Vec<Project>,
     error: Option<String>,
     expanded: Option<bool>,
+    search_expanded: Option<bool>,
+    activity: HashMap<String, ProjectActivity>,
+    activity_stream: Option<Stream>,
+    next_activity: Option<Instant>,
+    next_home_catalog: Option<Instant>,
+    activity_known: bool,
+}
+
+#[derive(Clone, Copy, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum ProjectActivity {
+    Working,
+    Queued,
 }
 
 impl Catalog {
     fn request(&mut self, host: &str, mode: &str) {
+        self.next_home_catalog = Some(Instant::now() + Duration::from_secs(15));
         self.stream = Stream::open(host, json!({"mode":mode}));
         self.error = self
             .stream
@@ -196,6 +210,34 @@ impl Catalog {
             Err(()) => self.error = Some("Couldn’t load projects over SSH.".into()),
         }
         self.stream = None;
+    }
+
+    fn poll_activity(&mut self, host: &str) {
+        if !self.installed {
+            self.activity.clear();
+            self.activity_stream = None;
+            self.next_activity = None;
+            self.activity_known = false;
+            return;
+        }
+        if self.activity_stream.is_none()
+            && self.next_activity.is_none_or(|next| Instant::now() >= next)
+        {
+            self.activity_stream = Stream::open(host, json!({"mode":"activity"}));
+            self.next_activity = Some(Instant::now() + Duration::from_secs(4));
+            if self.activity_stream.is_none() {
+                self.activity.clear();
+                self.activity_known = false;
+            }
+        }
+        let update = match self.activity_stream.as_mut().map(Stream::read) {
+            Some(Ok(Some(event))) => serde_json::from_value(event["activity"].clone()).ok(),
+            Some(Err(())) => None,
+            _ => return,
+        };
+        self.activity_stream = None;
+        self.activity_known = update.is_some();
+        self.activity = update.unwrap_or_default();
     }
 }
 
@@ -938,6 +980,7 @@ pub(super) struct Projects {
     catalog: BTreeMap<String, Catalog>,
     chat: Option<Chat>,
     folder: Option<FolderDialog>,
+    query: String,
     save_error: bool,
     attachment_dir: Option<PathBuf>,
     composer: crate::composer_input::NativeComposer,
@@ -963,6 +1006,7 @@ impl Projects {
             chat,
             catalog: BTreeMap::new(),
             folder: None,
+            query: String::new(),
             save_error: false,
             attachment_dir,
             composer: crate::composer_input::NativeComposer::default(),
@@ -1058,6 +1102,77 @@ impl Projects {
         self.save();
     }
 
+    fn poll_catalogs(&mut self, hosts: &[(String, String)], live: bool) {
+        self.catalog
+            .retain(|id, _| hosts.iter().any(|(host, _)| host == id));
+        for (host, _) in hosts {
+            let entry = self.catalog.entry(host.clone()).or_insert_with(|| {
+                let mut entry = Catalog::default();
+                entry.request(host, "catalog");
+                entry
+            });
+            entry.poll();
+            if live
+                && entry.installed
+                && entry.stream.is_none()
+                && entry
+                    .next_home_catalog
+                    .is_some_and(|next| Instant::now() >= next)
+            {
+                entry.request(host, "catalog");
+            }
+            entry.poll_activity(host);
+        }
+    }
+
+    pub(super) fn home_towers(&mut self, hosts: &[(String, String)]) -> Vec<crate::home::Tower> {
+        self.poll_catalogs(hosts, true);
+        hosts
+            .iter()
+            .map(|(id, label)| {
+                let entry = &self.catalog[id];
+                crate::home::Tower {
+                    id: id.clone(),
+                    label: label.clone(),
+                    loading: entry.items.is_empty() && entry.stream.is_some(),
+                    available: entry.activity_known,
+                    agents: entry
+                        .items
+                        .iter()
+                        .map(|project| crate::home::Agent {
+                            id: project.pid.clone(),
+                            name: project.name.clone(),
+                            activity: entry.activity.get(&project.pid).copied(),
+                        })
+                        .collect(),
+                }
+            })
+            .collect()
+    }
+
+    pub(super) fn open_from_home(&mut self, host: &str, label: String, id: &str) -> bool {
+        let Some(project) = self
+            .catalog
+            .get(host)
+            .and_then(|entry| entry.items.iter().find(|project| project.pid == id))
+            .cloned()
+        else {
+            return false;
+        };
+        if !self
+            .chat
+            .as_ref()
+            .is_some_and(|chat| chat.selected.host == host && chat.selected.project.pid == id)
+        {
+            self.select(Some(Selection {
+                host: host.to_owned(),
+                label,
+                project,
+            }));
+        }
+        true
+    }
+
     pub fn poll(
         &mut self,
         ctx: &egui::Context,
@@ -1101,8 +1216,11 @@ impl Projects {
         drawer: bool,
         sidebar: &mut bool,
         desktops: &mut desktops::Desktops,
-        hosts: &[(String, String)],
+        servers: &crate::servers::Servers,
+        network: crate::tailnet::State,
     ) {
+        let hosts = servers.connected_hosts();
+        let hosts = hosts.as_slice();
         let header_height = if self.chat.is_some() { 50.0 } else { 49.0 };
         let header = Rect::from_min_size(safe.min, vec2(safe.width(), header_height));
         ui.painter()
@@ -1146,6 +1264,7 @@ impl Projects {
                 )
                 && self.folder.is_none()
             {
+                ui.memory_mut(|memory| memory.surrender_focus(project_search_id()));
                 *sidebar = true;
             }
         }
@@ -1256,6 +1375,7 @@ impl Projects {
                 Stroke::new(1.3, color),
             );
             if response.on_hover_text("Open project folder").clicked() {
+                ui.memory_mut(|memory| memory.surrender_focus(project_search_id()));
                 let preferred = hosts
                     .iter()
                     .find(|(host, _)| {
@@ -1291,7 +1411,7 @@ impl Projects {
                 UiBuilder::new()
                     .max_rect(body)
                     .layout(Layout::top_down(Align::Min)),
-                |ui| self.list(ui, hosts),
+                |ui| self.list(ui, hosts, servers, network),
             );
             if !drawer {
                 self.folder_dialog(ui, safe, hosts);
@@ -1299,153 +1419,256 @@ impl Projects {
         }
     }
 
-    fn list(&mut self, ui: &mut Ui, hosts: &[(String, String)]) {
+    fn list(
+        &mut self,
+        ui: &mut Ui,
+        hosts: &[(String, String)],
+        servers: &crate::servers::Servers,
+        network: crate::tailnet::State,
+    ) {
         ui.ctx().request_repaint_after(Duration::from_millis(300));
-        self.catalog
-            .retain(|id, _| hosts.iter().any(|(host, _)| host == id));
+        let search_changed = crate::servers::status_search(
+            ui,
+            &mut self.query,
+            project_search_id(),
+            "Search projects…",
+        );
+        ui.add_space(4.0);
+        let query = self.query.trim().to_lowercase();
+        let searching = !query.is_empty();
+        self.poll_catalogs(hosts, false);
         if hosts.is_empty() {
-            ui.weak("Connect to a host over SSH in Server to see its projects.");
+            use crate::tailnet::State;
+            let (message, busy) = match network {
+                State::Connecting => ("Connecting to Tailscale…", true),
+                State::Reconnecting => ("Reconnecting to Tailscale…", true),
+                State::Connected if servers.project_connections_pending() => {
+                    ("Reconnecting to servers over SSH…", true)
+                }
+                State::Connected => (
+                    "Connect to a host over SSH in Server to see its projects.",
+                    false,
+                ),
+                _ => (
+                    "Connect to Tailscale in Settings to load your projects.",
+                    false,
+                ),
+            };
+            egui::Frame::new()
+                .fill(Color32::from_rgb(27, 27, 31))
+                .stroke(Stroke::new(1.0, Color32::from_gray(46)))
+                .inner_margin(egui::Margin::symmetric(8, 5))
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.horizontal(|ui| {
+                        if busy {
+                            ui.add(egui::Spinner::new().size(13.0).color(SIDEBAR_ACCENT));
+                        }
+                        ui.add(egui::Label::new(message).wrap());
+                    });
+                });
+            if busy {
+                ui.add_space(8.0);
+                project_placeholders(ui, 4);
+            }
             return;
         }
         let mut selected = None;
-        egui::ScrollArea::vertical()
+        let mut scroll = egui::ScrollArea::vertical()
             .id_salt("project-folder-list")
-            .auto_shrink([false, false])
-            .show(ui, |ui| {
-                for (host, label) in hosts {
-                    let entry = self.catalog.entry(host.clone()).or_insert_with(|| {
-                        let mut entry = Catalog::default();
-                        entry.request(host, "catalog");
-                        entry
-                    });
-                    entry.poll();
-                    let open = entry.expanded.unwrap_or(
-                        !entry.items.is_empty()
-                            || (entry.stream.is_none()
-                                && (!entry.installed || entry.error.is_some())),
+            .auto_shrink([false, false]);
+        if search_changed {
+            scroll = scroll.vertical_scroll_offset(0.0);
+        }
+        scroll.show(ui, |ui| {
+            let mut shown = false;
+            for (host, label) in hosts {
+                let entry = self
+                    .catalog
+                    .get_mut(host)
+                    .expect("catalog polled for connected host");
+                if search_changed {
+                    entry.search_expanded = None;
+                }
+                let host_matches = label.to_lowercase().contains(&query);
+                let matches = |project: &&Project| {
+                    host_matches || project.name.to_lowercase().contains(&query)
+                };
+                if searching
+                    && !host_matches
+                    && !entry.items.iter().any(|project| matches(&project))
+                    && !(entry.items.is_empty() && entry.stream.is_some())
+                {
+                    continue;
+                }
+                shown = true;
+                let open = if searching {
+                    entry.search_expanded.unwrap_or(true)
+                } else {
+                    entry.expanded.unwrap_or(
+                        !entry.items.is_empty() || !entry.installed || entry.error.is_some(),
+                    )
+                };
+                ui.push_id(host, |ui| {
+                    let (row, _) = ui.allocate_exact_size(
+                        vec2(ui.available_width(), 37.0),
+                        egui::Sense::hover(),
                     );
-                    ui.push_id(host, |ui| {
-                        let (row, _) = ui.allocate_exact_size(
-                            vec2(ui.available_width(), 37.0),
-                            egui::Sense::hover(),
+                    let refresh = Rect::from_min_max(pos2(row.right() - 38.0, row.top()), row.max);
+                    let group = Rect::from_min_max(row.min, pos2(refresh.left(), row.bottom()));
+                    let toggle = ui.interact(
+                        group,
+                        ui.make_persistent_id("host-folders"),
+                        egui::Sense::click(),
+                    );
+                    toggle.widget_info(|| {
+                        egui::WidgetInfo::labeled(
+                            egui::Role::Button,
+                            toggle.enabled(),
+                            format!("{} {label}", if open { "Collapse" } else { "Expand" }),
+                        )
+                    });
+                    let reload = ui.interact(
+                        refresh,
+                        ui.make_persistent_id("refresh-folders"),
+                        egui::Sense::click(),
+                    );
+                    reload.widget_info(|| {
+                        egui::WidgetInfo::labeled(
+                            egui::Role::Button,
+                            reload.enabled(),
+                            format!("Refresh {label}"),
+                        )
+                    });
+                    let fill = Color32::from_gray(if toggle.hovered() || toggle.has_focus() {
+                        39
+                    } else if open {
+                        32
+                    } else {
+                        25
+                    });
+                    ui.painter().rect(
+                        row,
+                        0,
+                        fill,
+                        Stroke::new(1.0, Color32::from_gray(49)),
+                        egui::StrokeKind::Inside,
+                    );
+                    if open {
+                        ui.painter().vline(
+                            row.left() + 1.0,
+                            row.y_range(),
+                            Stroke::new(2.0, SIDEBAR_ACCENT),
                         );
-                        let refresh =
-                            Rect::from_min_max(pos2(row.right() - 38.0, row.top()), row.max);
-                        let group = Rect::from_min_max(row.min, pos2(refresh.left(), row.bottom()));
-                        let toggle = ui.interact(
-                            group,
-                            ui.make_persistent_id("host-folders"),
-                            egui::Sense::click(),
-                        );
-                        toggle.widget_info(|| {
-                            egui::WidgetInfo::labeled(
-                                egui::Role::Button,
-                                toggle.enabled(),
-                                format!("{} {label}", if open { "Collapse" } else { "Expand" }),
-                            )
-                        });
-                        let reload = ui.interact(
-                            refresh,
-                            ui.make_persistent_id("refresh-folders"),
-                            egui::Sense::click(),
-                        );
-                        reload.widget_info(|| {
-                            egui::WidgetInfo::labeled(
-                                egui::Role::Button,
-                                reload.enabled(),
-                                format!("Refresh {label}"),
-                            )
-                        });
-                        let fill = Color32::from_gray(if toggle.hovered() || toggle.has_focus() {
-                            39
-                        } else if open {
-                            32
-                        } else {
-                            25
-                        });
-                        ui.painter().rect(
-                            row,
-                            0,
-                            fill,
-                            Stroke::new(1.0, Color32::from_gray(49)),
-                            egui::StrokeKind::Inside,
-                        );
-                        if open {
-                            ui.painter().vline(
-                                row.left() + 1.0,
-                                row.y_range(),
-                                Stroke::new(2.0, SIDEBAR_ACCENT),
-                            );
-                        }
-                        let ink = Color32::from_gray(209);
-                        paint_project_chevron(ui, row.left_center() + vec2(14.0, 0.0), open, ink);
-                        paint_project_server(ui, row.left_center() + vec2(35.0, 0.0), ink);
+                    }
+                    let ink = Color32::from_gray(209);
+                    let working = entry
+                        .items
+                        .iter()
+                        .filter(|project| {
+                            entry.activity.get(&project.pid) == Some(&ProjectActivity::Working)
+                        })
+                        .count();
+                    let label_end = if working > 0 {
+                        group.right() - 70.0
+                    } else {
+                        group.right()
+                    };
+                    paint_project_chevron(ui, row.left_center() + vec2(14.0, 0.0), open, ink);
+                    paint_project_server(ui, row.left_center() + vec2(35.0, 0.0), ink);
+                    paint_header_label(
+                        ui,
+                        Rect::from_min_max(
+                            row.min + vec2(49.0, 0.0),
+                            pos2(label_end, group.bottom()),
+                        ),
+                        label,
+                        14.0,
+                        ink,
+                    );
+                    if working > 0 {
                         paint_header_label(
                             ui,
-                            Rect::from_min_max(row.min + vec2(49.0, 0.0), group.max),
-                            label,
-                            14.0,
-                            ink,
+                            Rect::from_min_max(pos2(label_end, row.top()), group.max),
+                            &format!("{working} working"),
+                            11.0,
+                            SIDEBAR_ACCENT,
                         );
-                        if entry.stream.is_some() {
-                            ui.put(
-                                Rect::from_center_size(refresh.center(), vec2(15.0, 15.0)),
-                                egui::Spinner::new().size(14.0),
-                            );
+                    }
+                    if entry.stream.is_some() {
+                        ui.put(
+                            Rect::from_center_size(refresh.center(), vec2(15.0, 15.0)),
+                            egui::Spinner::new().size(14.0),
+                        );
+                    } else {
+                        let color = if reload.hovered() || reload.has_focus() {
+                            SIDEBAR_ACCENT
                         } else {
-                            let color = if reload.hovered() || reload.has_focus() {
-                                SIDEBAR_ACCENT
-                            } else {
-                                ink
-                            };
-                            paint_refresh(ui, refresh.center(), color);
-                            if reload.on_hover_text("Refresh projects").clicked() {
-                                entry.request(host, "catalog");
-                            }
+                            ink
+                        };
+                        paint_refresh(ui, refresh.center(), color);
+                        if reload.on_hover_text("Refresh projects").clicked() {
+                            entry.request(host, "catalog");
                         }
-                        if toggle.clicked() {
+                    }
+                    if toggle.clicked() {
+                        if searching {
+                            entry.search_expanded = Some(!open);
+                        } else {
                             entry.expanded = Some(!open);
                         }
-                        if open {
-                            ui.spacing_mut().item_spacing.y = 0.0;
-                            for project in &entry.items {
-                                ui.push_id(&project.pid, |ui| {
-                                    if project_folder_row(ui, project) {
-                                        selected = Some(Selection {
-                                            host: host.clone(),
-                                            label: label.clone(),
-                                            project: project.clone(),
-                                        });
-                                    }
-                                });
-                            }
-                            if let Some(error) = &entry.error {
-                                ui.add_space(5.0);
-                                ui.colored_label(SIDEBAR_ACCENT, error);
-                            }
-                            if entry.stream.is_none() && !entry.installed {
-                                let action = if entry.repair {
-                                    "Repair Orb Codex"
-                                } else {
-                                    "Install Orb Codex"
-                                };
-                                ui.add_space(5.0);
-                                if ui.add(Button::new(action).corner_radius(0)).clicked() {
-                                    entry.request(host, "install");
+                    }
+                    if open {
+                        ui.spacing_mut().item_spacing.y = 0.0;
+                        for project in entry.items.iter().filter(matches) {
+                            ui.push_id(&project.pid, |ui| {
+                                if project_folder_row(
+                                    ui,
+                                    project,
+                                    entry.activity.get(&project.pid).copied(),
+                                ) {
+                                    selected = Some(Selection {
+                                        host: host.clone(),
+                                        label: label.clone(),
+                                        project: project.clone(),
+                                    });
                                 }
-                            } else if entry.items.is_empty()
-                                && entry.stream.is_none()
-                                && entry.error.is_none()
-                            {
-                                ui.add_space(5.0);
-                                ui.weak("No projects yet.");
-                            }
+                            });
                         }
-                    });
-                    ui.add_space(6.0);
-                }
-            });
+                        if entry.items.is_empty() && entry.stream.is_some() {
+                            project_placeholders(ui, 3);
+                        }
+                        if let Some(error) = &entry.error {
+                            ui.add_space(5.0);
+                            ui.colored_label(SIDEBAR_ACCENT, error);
+                        }
+                        if entry.stream.is_none() && !entry.installed {
+                            let action = if entry.repair {
+                                "Repair Orb Codex"
+                            } else {
+                                "Install Orb Codex"
+                            };
+                            ui.add_space(5.0);
+                            if ui.add(Button::new(action).corner_radius(0)).clicked() {
+                                entry.request(host, "install");
+                            }
+                        } else if entry.items.is_empty()
+                            && entry.stream.is_none()
+                            && entry.error.is_none()
+                        {
+                            ui.add_space(5.0);
+                            ui.weak("No projects yet.");
+                        }
+                    }
+                });
+                ui.add_space(6.0);
+            }
+            if !shown {
+                ui.weak("No projects match your search.");
+            }
+        });
         if let Some(selected) = selected {
+            ui.memory_mut(|memory| memory.surrender_focus(project_search_id()));
             self.select(Some(selected));
         }
     }
@@ -1642,6 +1865,10 @@ impl Projects {
     }
 }
 
+fn project_search_id() -> egui::Id {
+    egui::Id::unique("project-list-search")
+}
+
 fn browse_project_folders(ui: &mut Ui, folder: &mut FolderDialog, enabled: bool, height: f32) {
     let path = folder
         .listing
@@ -1758,7 +1985,7 @@ fn browse_project_folders(ui: &mut Ui, folder: &mut FolderDialog, enabled: bool,
                                 ui.horizontal(|ui| {
                                     let width =
                                         ui.available_width() - 34.0 - ui.spacing().item_spacing.x;
-                                    if folder_row(ui, name, name, 16.0, width) {
+                                    if folder_row(ui, name, name, 16.0, width, None) {
                                         destination = Some(Path::new(&listing.path).join(name));
                                     }
                                     let button = ui
@@ -1935,14 +2162,56 @@ fn edit_project_folder(ui: &mut Ui, folder: &mut FolderDialog, connected: bool) 
     }
 }
 
-fn project_folder_row(ui: &mut Ui, project: &Project) -> bool {
-    folder_row(ui, &project.name, &project.root, 35.0, ui.available_width())
+fn project_placeholders(ui: &mut Ui, count: usize) {
+    for index in 0..count {
+        let (rect, _) =
+            ui.allocate_exact_size(vec2(ui.available_width(), 30.0), egui::Sense::hover());
+        ui.painter()
+            .rect_filled(rect.shrink2(vec2(0.0, 1.0)), 0, Color32::from_gray(27));
+        let placeholder =
+            Rect::from_center_size(rect.left_center() + vec2(32.0, 0.0), vec2(12.0, 10.0));
+        ui.painter()
+            .rect_filled(placeholder, 2, Color32::from_gray(46));
+        let width = rect.width() * [0.47, 0.33, 0.41][index % 3];
+        ui.painter().rect_filled(
+            Rect::from_min_size(rect.left_center() + vec2(51.0, -3.0), vec2(width, 6.0)),
+            2,
+            Color32::from_gray(46),
+        );
+    }
 }
 
-fn folder_row(ui: &mut Ui, name: &str, tooltip: &str, indent: f32, width: f32) -> bool {
+fn project_folder_row(ui: &mut Ui, project: &Project, activity: Option<ProjectActivity>) -> bool {
+    folder_row(
+        ui,
+        &project.name,
+        &project.root,
+        35.0,
+        ui.available_width(),
+        activity,
+    )
+}
+
+fn folder_row(
+    ui: &mut Ui,
+    name: &str,
+    tooltip: &str,
+    indent: f32,
+    width: f32,
+    activity: Option<ProjectActivity>,
+) -> bool {
     let (row, response) = ui.allocate_exact_size(vec2(width.max(1.0), 34.0), egui::Sense::click());
-    response
-        .widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, response.enabled(), name));
+    let status = activity.map(|activity| match activity {
+        ProjectActivity::Working => ("Working", SIDEBAR_ACCENT),
+        ProjectActivity::Queued => ("Queued", ui.visuals().weak_text_color()),
+    });
+    response.widget_info(|| {
+        let label = status.map_or_else(
+            || name.to_owned(),
+            |(status, _)| format!("{name}, {status}"),
+        );
+        egui::WidgetInfo::labeled(egui::Role::Button, response.enabled(), label)
+    });
     let fill = Color32::from_gray(if response.hovered() || response.has_focus() {
         39
     } else {
@@ -1956,16 +2225,26 @@ fn folder_row(ui: &mut Ui, name: &str, tooltip: &str, indent: f32, width: f32) -
         egui::StrokeKind::Inside,
     );
     paint_project_folder(ui, row.left_center() + vec2(indent, 0.0), SIDEBAR_ACCENT);
+    let label_end = if status.is_some() { 94.0 } else { 29.0 };
     paint_header_label(
         ui,
         Rect::from_min_max(
             row.min + vec2(indent + 16.0, 0.0),
-            row.max - vec2(29.0, 0.0),
+            row.max - vec2(label_end, 0.0),
         ),
         name,
         13.0,
         Color32::from_gray(224),
     );
+    if let Some((status, color)) = status {
+        let status_rect = Rect::from_min_max(
+            row.right_top() - vec2(78.0, 0.0),
+            row.right_bottom() - vec2(24.0, 0.0),
+        );
+        ui.painter()
+            .circle_filled(status_rect.left_center() - vec2(7.0, 0.0), 2.6, color);
+        paint_header_label(ui, status_rect, status, 11.0, color);
+    }
     paint_project_chevron(
         ui,
         row.right_center() - vec2(15.0, 0.0),

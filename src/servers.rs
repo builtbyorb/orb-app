@@ -302,6 +302,19 @@ impl Servers {
         !self.sessions.is_empty() || !self.remembered.is_empty()
     }
 
+    pub(super) fn project_connections_pending(&self) -> bool {
+        self.sessions
+            .values()
+            .any(|session| session.status.state == "working")
+            || (!self.remembered.is_empty()
+                && known_peers().iter().any(|peer| {
+                    peer.online
+                        && self.remembered.contains_key(&peer.id)
+                        && !self.sessions.contains_key(&peer.id)
+                        && !self.retry_after.get(&peer.id).is_some_and(Option::is_none)
+                }))
+    }
+
     pub(super) fn tick(&mut self, ctx: &egui::Context, tailnet_connected: bool) {
         self.poll(ctx);
         if self.remembered.is_empty() {

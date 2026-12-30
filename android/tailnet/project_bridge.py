@@ -181,6 +181,24 @@ def catalog():
     return projects
 
 
+def project_activity():
+    rows = read_db(
+        RUNNER / "runner.sqlite",
+        "SELECT pid, max(started) FROM queue GROUP BY pid",
+    )
+    if not rows:
+        return {}
+    # A stopped runner can leave a started job in SQLite until its next startup.
+    with socket.socket(socket.AF_UNIX) as runner:
+        runner.settimeout(1)
+        try:
+            runner.connect(str(RUNNER / "runner.sock"))
+        except (FileNotFoundError, ConnectionRefusedError, TimeoutError):
+            return {}
+    return {pid: "working" if started else "queued" for pid, started in rows
+            if PROJECT.fullmatch(pid)}
+
+
 def browse_folders(location):
     if location is None:
         projects = HOME / "Projects"
@@ -418,6 +436,9 @@ def main():
         return
     if mode == "browse":
         emit(browse_folders(req.get("root")))
+        return
+    if mode == "activity":
+        emit(dict(activity=project_activity()))
         return
     root = pathlib.Path(req["root"])
     if not root.is_absolute() or not root.is_dir():

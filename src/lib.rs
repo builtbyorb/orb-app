@@ -2,6 +2,7 @@
 
 mod composer_input;
 mod desktops;
+mod home;
 mod projects;
 mod servers;
 mod ssh_identity;
@@ -227,6 +228,7 @@ struct Orb {
     servers: servers::Servers,
     desktops: desktops::Desktops,
     projects: projects::Projects,
+    home: home::Home,
     tailnet: tailnet::Tailnet,
     ssh_key: ssh_key_card::SshKeyCard,
     search: String,
@@ -413,6 +415,51 @@ impl Orb {
         );
     }
 
+    fn home_page(&mut self, ui: &mut Ui, safe: Rect, drawer_visible: bool) {
+        let header = Rect::from_min_size(safe.min, vec2(safe.width(), 49.0));
+        ui.painter()
+            .rect_filled(header, 0, Color32::from_rgb(22, 22, 27));
+        ui.painter().text(
+            header.center(),
+            Align2::CENTER_CENTER,
+            "Home",
+            egui::FontId::proportional(17.0),
+            SIDEBAR_TEXT,
+        );
+        let menu = Rect::from_center_size(
+            pos2(header.left() + 32.0, header.center().y),
+            vec2(38.0, 38.0),
+        );
+        if !drawer_visible
+            && navigation_button_with_radius(
+                ui,
+                menu,
+                NavigationIcon::Menu,
+                "Open sidebar",
+                false,
+                0.0,
+            )
+        {
+            self.sidebar_open = true;
+        }
+
+        let hosts = self.servers.connected_hosts();
+        let towers = self.projects.home_towers(&hosts);
+        let empty = match self.tailnet.state() {
+            tailnet::State::Connecting | tailnet::State::Reconnecting => {
+                "Reconnecting to Tailscale…"
+            }
+            _ if self.servers.project_connections_pending() => "Waiting for SSH connections…",
+            _ => "Connect a server in Server to see its tower.",
+        };
+        let canvas = Rect::from_min_max(header.left_bottom(), safe.max);
+        if let Some((host, label, project)) = self.home.show(ui, canvas, towers, empty)
+            && self.projects.open_from_home(&host, label, &project)
+        {
+            self.page = Page::Projects;
+        }
+    }
+
     fn secondary_page(&mut self, ui: &mut Ui, screen: Rect, safe: Rect, drawer_visible: bool) {
         if matches!(self.page, Page::Desktops | Page::Projects) && self.desktops.viewer.is_some() {
             self.desktop_viewer(ui, safe);
@@ -425,7 +472,8 @@ impl Orb {
                 drawer_visible,
                 &mut self.sidebar_open,
                 &mut self.desktops,
-                &self.servers.connected_hosts(),
+                &self.servers,
+                *self.tailnet.state(),
             );
             return;
         }
@@ -883,20 +931,7 @@ impl eframe::App for Orb {
                     if self.page != Page::Home {
                         self.secondary_page(ui, screen, safe, drawer_visible);
                     } else {
-                        ui.painter().text(
-                            screen.center(),
-                            Align2::CENTER_CENTER,
-                            "Hello world",
-                            egui::FontId::proportional(30.0),
-                            ui.visuals().strong_text_color(),
-                        );
-                        let open = Rect::from_min_size(
-                            safe.left_top() + vec2(16.0, 12.0),
-                            vec2(44.0, 44.0),
-                        );
-                        if sidebar_trigger(ui, open, drawer_visible) {
-                            self.sidebar_open = true;
-                        }
+                        self.home_page(ui, safe, drawer_visible);
                     }
                 });
                 if drawer_visible {
@@ -1068,6 +1103,7 @@ fn android_main(activity: AndroidApp) {
                 servers,
                 desktops: desktops::Desktops::default(),
                 projects: projects::Projects::new(activity.internal_data_path()),
+                home: home::Home::new(activity.internal_data_path()),
                 activity,
                 update: Update::Idle,
                 sidebar_open: false,
