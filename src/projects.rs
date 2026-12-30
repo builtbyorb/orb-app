@@ -320,15 +320,20 @@ struct UsageWindow {
 }
 
 impl UsageWindow {
-    fn label(&self) -> String {
-        let remaining = 100 - self.used_percent.clamp(0, 100);
-        let window = match self.window_duration_mins {
-            Some(minutes) if minutes > 0 && minutes % 1440 == 0 => format!("{}d ", minutes / 1440),
-            Some(minutes) if minutes > 0 && minutes % 60 == 0 => format!("{}h ", minutes / 60),
-            Some(minutes) if minutes > 0 => format!("{minutes}m "),
+    fn remaining(&self) -> i32 {
+        100 - self.used_percent.clamp(0, 100)
+    }
+
+    fn period(&self, compact: bool) -> String {
+        match self.window_duration_mins {
+            Some(minutes) if minutes > 0 && minutes % 1440 == 0 => {
+                let unit = if compact { "d" } else { "-day" };
+                format!("{}{unit}", minutes / 1440)
+            }
+            Some(minutes) if minutes > 0 && minutes % 60 == 0 => format!("{}h", minutes / 60),
+            Some(minutes) if minutes > 0 => format!("{minutes}m"),
             _ => String::new(),
-        };
-        format!("{window}{remaining}% left")
+        }
     }
 }
 
@@ -339,7 +344,7 @@ struct Chat {
     models_error: Option<String>,
     usage_stream: Option<Stream>,
     usage_refresh_at: Instant,
-    usage_summary: String,
+    usage_windows: Option<Vec<UsageWindow>>,
     tool: Option<(String, bool, Stream)>,
     models: Vec<Model>,
     messages: Vec<Message>,
@@ -380,7 +385,7 @@ impl Chat {
             models_error: None,
             usage_stream: None,
             usage_refresh_at: Instant::now(),
-            usage_summary: String::new(),
+            usage_windows: None,
             tool: None,
             models: Vec::new(),
             messages: Vec::new(),
@@ -435,7 +440,7 @@ impl Chat {
         if self.usage_stream.is_none() && Instant::now() >= self.usage_refresh_at {
             self.usage_stream = self.open("usage");
             if self.usage_stream.is_none() {
-                self.usage_summary = "Unavailable".into();
+                self.usage_windows = Some(Vec::new());
                 self.usage_refresh_at = Instant::now() + Duration::from_secs(300);
             }
         }
@@ -448,17 +453,9 @@ impl Chat {
             _ => return,
         };
         self.usage_stream = None;
-        if windows.is_empty() {
-            self.usage_summary = "Unavailable".into();
-            self.usage_refresh_at = Instant::now() + Duration::from_secs(300);
-        } else {
-            self.usage_summary = windows
-                .iter()
-                .map(UsageWindow::label)
-                .collect::<Vec<_>>()
-                .join("  ·  ");
-            self.usage_refresh_at = Instant::now() + Duration::from_secs(120);
-        }
+        self.usage_refresh_at =
+            Instant::now() + Duration::from_secs(if windows.is_empty() { 300 } else { 120 });
+        self.usage_windows = Some(windows);
     }
 
     fn model(&self, model: &str) -> Option<&Model> {
@@ -561,7 +558,7 @@ impl Chat {
         self.models_stream = None;
         self.usage_stream = None;
         self.usage_refresh_at = Instant::now();
-        self.usage_summary.clear();
+        self.usage_windows = None;
         self.tool = None;
         self.pending = None;
         self.running = false;
@@ -1931,18 +1928,27 @@ fn chat_view(
     } else {
         30.0 + gap
     };
-    let actions_height = if show_turn_actions { 28.0 + gap } else { 0.0 };
-    let usage_height = if chat.joined { 24.0 + gap } else { 0.0 };
+    let status_row = if show_turn_actions || chat.joined {
+        28.0
+    } else {
+        0.0
+    };
     let suggestion_height = if show_suggestion { 24.0 + gap } else { 0.0 };
-    let composer_height =
-        editor_height + toolbar_height + 16.0 + 2.0 * gap + attachments_height + suggestion_height;
+    let composer_height = editor_height
+        + toolbar_height
+        + 16.0
+        + 2.0 * gap
+        + attachments_height
+        + suggestion_height
+        + if status_row > 0.0 {
+            status_row + gap
+        } else {
+            0.0
+        };
     let composer_top = (bottom - composer_height).max(bar.top());
     let history = Rect::from_min_max(
         pos2(bar.left(), bar.top() + 4.0),
-        pos2(
-            bar.right(),
-            composer_top - actions_height - usage_height - 4.0,
-        ),
+        pos2(bar.right(), composer_top - 4.0),
     );
     let mut preview = None;
     if history.height() > 8.0 {
@@ -2064,48 +2070,6 @@ fn chat_view(
         }
     }
     let ready = chat.can_submit(draft);
-    let actions_bottom = composer_top - usage_height;
-    if show_turn_actions {
-        let actions = Rect::from_min_max(
-            pos2(bar.left() + 7.0, actions_bottom - actions_height),
-            pos2(bar.right(), actions_bottom - gap),
-        );
-        ui.scope_builder(UiBuilder::new().max_rect(actions), |ui| {
-            ui.horizontal_centered(|ui| {
-                if chat.running {
-                    if ui
-                        .add_enabled(ready && chat.turn.is_some(), Button::new("Steer"))
-                        .clicked()
-                    {
-                        chat.submit(draft, true);
-                    }
-                    if ui.small_button("Stop").clicked() {
-                        chat.send(json!({"op":"stop"}));
-                    }
-                } else if ui.small_button("Resume queue").clicked() {
-                    chat.send(json!({"op":"resume"}));
-                }
-            });
-        });
-    }
-    if chat.joined {
-        let usage = Rect::from_min_max(
-            pos2(bar.left() + 7.0, actions_bottom),
-            pos2(bar.right() - 7.0, composer_top - gap),
-        );
-        ui.scope_builder(
-            UiBuilder::new()
-                .max_rect(usage)
-                .layout(Layout::left_to_right(Align::Center)),
-            |ui| {
-                ui.label(RichText::new("Codex usage").small().weak());
-                let summary = nonempty(&chat.usage_summary).unwrap_or("Checking…");
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    ui.add(egui::Label::new(RichText::new(summary).small()).truncate());
-                });
-            },
-        );
-    }
     let composer = Rect::from_min_max(pos2(bar.left(), composer_top), pos2(bar.right(), bottom));
     ui.scope_builder(
         UiBuilder::new()
@@ -2118,6 +2082,9 @@ fn chat_view(
                 .inner_margin(8)
                 .show(ui, |ui| {
                     ui.set_width(ui.available_width());
+                    if status_row > 0.0 {
+                        composer_status(ui, chat, draft, ready, status_row);
+                    }
                     if !draft.attachments.is_empty() {
                         draft_attachments(ui, chat, draft);
                     }
@@ -2267,6 +2234,112 @@ fn chat_view(
                 });
         },
     );
+}
+
+fn composer_status(ui: &mut Ui, chat: &mut Chat, draft: &mut Draft, ready: bool, height: f32) {
+    let (rect, _) =
+        ui.allocate_exact_size(vec2(ui.available_width(), height), egui::Sense::hover());
+    ui.scope_builder(
+        UiBuilder::new()
+            .max_rect(rect)
+            .layout(Layout::left_to_right(Align::Center)),
+        |ui| {
+            if chat.running {
+                if ui
+                    .add_enabled(
+                        ready && chat.turn.is_some(),
+                        Button::new("Steer").corner_radius(0),
+                    )
+                    .clicked()
+                {
+                    chat.submit(draft, true);
+                }
+                if ui.add(Button::new("Stop").corner_radius(0)).clicked() {
+                    chat.send(json!({"op":"stop"}));
+                }
+            } else if !chat.queue.is_empty()
+                && ui
+                    .add(Button::new("Resume queue").corner_radius(0))
+                    .clicked()
+            {
+                chat.send(json!({"op":"resume"}));
+            }
+            if chat.joined {
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    match chat.usage_windows.as_deref() {
+                        Some(windows) if !windows.is_empty() => {
+                            for window in windows.iter().rev() {
+                                usage_metric(ui, window, windows.len() > 1);
+                            }
+                        }
+                        status => {
+                            let label = if status.is_none() {
+                                "Checking Codex usage…"
+                            } else {
+                                "Codex usage unavailable"
+                            };
+                            ui.add(
+                                egui::Label::new(RichText::new(label).small().weak()).truncate(),
+                            );
+                        }
+                    }
+                });
+            }
+        },
+    );
+    let y = rect.bottom() + ui.spacing().item_spacing.y * 0.5;
+    ui.painter()
+        .hline(rect.x_range(), y, Stroke::new(1.0, Color32::from_gray(48)));
+}
+
+fn usage_metric(ui: &mut Ui, window: &UsageWindow, compact: bool) {
+    let remaining = window.remaining();
+    let period = window.period(compact);
+    let full_label = format!("Codex usage · {} {remaining}% left", window.period(false));
+    let (ring, _) = ui.allocate_exact_size(vec2(12.0, 12.0), egui::Sense::hover());
+    let center = ring.center();
+    let radius = 5.0;
+    let stroke = Stroke::new(1.4, SIDEBAR_ACCENT);
+    ui.painter().circle_stroke(
+        center,
+        radius,
+        Stroke::new(stroke.width, Color32::from_gray(60)),
+    );
+    if remaining == 100 {
+        ui.painter().circle_stroke(center, radius, stroke);
+    } else if remaining > 0 {
+        let segments = (remaining as usize * 32).div_ceil(100);
+        let sweep = std::f32::consts::TAU * remaining as f32 / 100.0;
+        let points = (0..=segments)
+            .map(|segment| {
+                let angle = sweep * segment as f32 / segments as f32 - std::f32::consts::FRAC_PI_2;
+                center + radius * vec2(angle.cos(), angle.sin())
+            })
+            .collect();
+        ui.painter().add(egui::Shape::line(points, stroke));
+    }
+
+    let font = egui::TextStyle::Small.resolve(ui.style());
+    let mut label = egui::text::LayoutJob::default();
+    if !period.is_empty() {
+        label.append(
+            &format!("{period} "),
+            0.0,
+            egui::TextFormat::simple(font.clone(), ui.visuals().weak_text_color()),
+        );
+    }
+    let percentage = if compact {
+        format!("{remaining}%")
+    } else {
+        format!("{remaining}% left")
+    };
+    label.append(
+        &percentage,
+        0.0,
+        egui::TextFormat::simple(font, SIDEBAR_ACCENT),
+    );
+    ui.add(egui::Label::new(label).truncate())
+        .on_hover_text(full_label);
 }
 
 fn draft_attachments(ui: &mut Ui, chat: &mut Chat, draft: &mut Draft) {
@@ -2606,7 +2679,7 @@ fn composer_models(
         button.rect.right_center() - vec2(9.0, 0.0),
         ui.visuals().weak_text_color(),
     );
-    let menu_width = (ui.clip_rect().width() - 24.0).clamp(116.0, 206.0);
+    let menu_width = (ui.clip_rect().width() - 24.0).clamp(116.0, 250.0);
     composer_popup(
         &button,
         ui,
@@ -2616,25 +2689,22 @@ fn composer_models(
         |ui| {
             ui.strong("Model");
             let column_width = (ui.available_width() - ui.spacing().item_spacing.x) * 0.5;
-            egui::ScrollArea::horizontal()
-                .id_salt("model-choices")
-                .max_height(34.0)
-                .show(ui, |ui| {
-                    ui.horizontal(|ui| {
-                        for model in chat.models.iter().map(Some).chain(std::iter::once(None)) {
-                            let id = model.map_or("", |model| &model.id);
-                            let label =
-                                model.map_or("Default", |model| short_model_label(&model.id));
-                            let selected = draft.model == id;
-                            if menu_choice(ui, label, column_width, selected, None) && !selected {
-                                draft.model = id.into();
-                                draft.effort = model
-                                    .and_then(|model| model.effort.clone())
-                                    .unwrap_or_default();
-                            }
+            let mut choices = chat.models.iter().map(Some).chain(std::iter::once(None));
+            while let Some(first) = choices.next() {
+                ui.horizontal(|ui| {
+                    for model in std::iter::once(first).chain(choices.next()) {
+                        let id = model.map_or("", |model| &model.id);
+                        let label = model.map_or("Default", |model| short_model_label(&model.id));
+                        let selected = draft.model == id;
+                        if menu_choice(ui, label, column_width, selected, None) && !selected {
+                            draft.model = id.into();
+                            draft.effort = model
+                                .and_then(|model| model.effort.clone())
+                                .unwrap_or_default();
                         }
-                    });
+                    }
                 });
+            }
             if chat.models_stream.is_some() {
                 ui.add(egui::Spinner::new().size(12.0));
             } else if chat.models.is_empty() || chat.models_error.is_some() {
@@ -2713,7 +2783,7 @@ fn composer_popup(
     content: impl FnOnce(&mut Ui),
 ) -> bool {
     let frame = square_popup_frame(ui);
-    let height = (button.rect.top() - top - 19.0).clamp(42.0, 240.0);
+    let height = (button.rect.top() - top - 19.0).clamp(42.0, 330.0);
     let mut anchor = button.rect;
     if align == egui::RectAlign::TOP_END {
         anchor.max.x = ui.clip_rect().right() - 12.0;
