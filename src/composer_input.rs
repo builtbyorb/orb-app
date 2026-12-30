@@ -33,13 +33,20 @@ pub struct NativeComposer {
     hint: String,
     covered: bool,
     text_height: i32,
+    command_mode: i32,
+}
+
+pub struct ComposerEdit {
+    pub key: String,
+    pub text: String,
+    pub cursor: Option<usize>,
 }
 
 impl NativeComposer {
     pub fn take_edit(
         &mut self,
         activity: &AndroidApp,
-    ) -> jni::errors::Result<Option<(String, String)>> {
+    ) -> jni::errors::Result<Option<ComposerEdit>> {
         let vm = unsafe { jni::JavaVM::from_raw(activity.vm_as_ptr().cast()) };
         let raw = activity.activity_as_ptr() as jni::sys::jobject;
         let (edit, height) = vm.attach_current_thread(|env| {
@@ -64,16 +71,27 @@ impl NativeComposer {
                 return Ok::<_, jni::errors::Error>((None, height));
             }
             let payload = env.cast_local::<JString>(value)?.try_to_string(env)?;
-            let edit = payload
-                .split_once('\n')
-                .map(|(key, text)| (key.to_owned(), text.to_owned()));
+            let mut parts = payload.splitn(4, '\n');
+            let edit = (|| {
+                let key = parts.next()?.to_owned();
+                let start = parts.next()?.parse::<usize>().ok();
+                let end = parts.next()?.parse::<usize>().ok();
+                Some(ComposerEdit {
+                    key,
+                    text: parts.next()?.to_owned(),
+                    cursor: start.filter(|_| start == end),
+                })
+            })();
             Ok((edit, height))
         })?;
         self.text_height = height;
-        if let Some((key, text)) = &edit
-            && self.shown.as_ref().is_some_and(|(shown, _)| shown == key)
+        if let Some(edit) = &edit
+            && self
+                .shown
+                .as_ref()
+                .is_some_and(|(shown, _)| shown == &edit.key)
         {
-            self.text.clone_from(text);
+            self.text.clone_from(&edit.text);
         }
         Ok(edit)
     }
@@ -141,6 +159,8 @@ impl NativeComposer {
         font_size: f32,
         pick_files: bool,
         covered: bool,
+        command_mode: i32,
+        cursor: Option<usize>,
     ) -> jni::errors::Result<()> {
         let px = |value: f32| (value * scale).round() as i32;
         let bounds = [
@@ -154,7 +174,11 @@ impl NativeComposer {
             .shown
             .as_ref()
             .is_none_or(|(id, old)| id != key || *old != bounds);
-        let update = geometry || self.text != text || self.hint != hint || self.covered != covered;
+        let update = geometry
+            || self.text != text
+            || self.hint != hint
+            || self.covered != covered
+            || self.command_mode != command_mode;
         if !update && !pick_files {
             return Ok(());
         }
@@ -170,7 +194,7 @@ impl NativeComposer {
                 env.call_method(
                     &activity,
                     jni_str!("showOrbComposer"),
-                    jni_sig!("(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;IIIIIZ)V"),
+                    jni_sig!("(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;IIIIIZII)V"),
                     &[
                         (&key).into(),
                         (&previous).into(),
@@ -182,6 +206,8 @@ impl NativeComposer {
                         bounds[3].into(),
                         bounds[4].into(),
                         covered.into(),
+                        command_mode.into(),
+                        cursor.and_then(|offset| i32::try_from(offset).ok()).unwrap_or(-1).into(),
                     ],
                 )?
                 .v()?;
@@ -201,6 +227,7 @@ impl NativeComposer {
         self.text = text.to_owned();
         self.hint = hint.to_owned();
         self.covered = covered;
+        self.command_mode = command_mode;
         Ok(())
     }
 

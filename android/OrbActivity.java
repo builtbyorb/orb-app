@@ -204,6 +204,16 @@ public final class OrbActivity extends NativeActivity {
         return copyText("Orb text", text);
     }
 
+    private int composerCommandMode;
+
+    private void publishComposerEdit() {
+        if (composer != null && !updatingComposer && composerKey != null) {
+            composerEdit.set(composerKey + "\n" + composer.getSelectionStart()
+                    + "\n" + composer.getSelectionEnd() + "\n" + composer.getText());
+            composerChanged();
+        }
+    }
+
     private void createComposer() {
         composer = new EditText(this) {
             private boolean hasSuggestion() {
@@ -229,13 +239,19 @@ public final class OrbActivity extends NativeActivity {
             private boolean swallowingSpace;
 
             @Override
+            protected void onSelectionChanged(int start, int end) {
+                super.onSelectionChanged(start, end);
+                publishComposerEdit();
+            }
+
+            @Override
             public boolean onKeyPreIme(int code, KeyEvent event) {
                 if (code == KeyEvent.KEYCODE_ESCAPE) {
-                    if (event.getAction() == KeyEvent.ACTION_DOWN && hasSuggestion()
+                    if (event.getAction() == KeyEvent.ACTION_DOWN && (hasSuggestion() || composerCommandMode != 0)
                             && event.hasNoModifiers()) {
                         if (event.getRepeatCount() == 0) {
                             swallowingEscape = true;
-                            suggestKeyAction("dismiss");
+                            suggestKeyAction(composerCommandMode != 0 ? "command-dismiss" : "dismiss");
                         }
                         return true;
                     }
@@ -249,6 +265,19 @@ public final class OrbActivity extends NativeActivity {
 
             @Override
             public boolean onKeyDown(int code, KeyEvent event) {
+                if (composerCommandMode != 0 && event.hasNoModifiers()) {
+                    String action = null;
+                    if (code == KeyEvent.KEYCODE_ESCAPE) action = "command-dismiss";
+                    if (composerCommandMode == 1) {
+                        if (code == KeyEvent.KEYCODE_ENTER || code == KeyEvent.KEYCODE_TAB) action = "command-accept";
+                        if (code == KeyEvent.KEYCODE_DPAD_UP) action = "command-up";
+                        if (code == KeyEvent.KEYCODE_DPAD_DOWN) action = "command-down";
+                    }
+                    if (action != null) {
+                        suggestKeyAction(action);
+                        return true;
+                    }
+                }
                 if (code == KeyEvent.KEYCODE_SPACE && (swallowingSpace
                         || (event.hasNoModifiers() && event.getRepeatCount() == 0 && acceptSuggestion()))) {
                     swallowingSpace = true;
@@ -386,10 +415,7 @@ public final class OrbActivity extends NativeActivity {
             @Override public void beforeTextChanged(CharSequence text, int start, int count, int after) {}
             @Override public void onTextChanged(CharSequence text, int start, int before, int count) {}
             @Override public void afterTextChanged(Editable text) {
-                if (!updatingComposer && composerKey != null) {
-                    composerEdit.set(composerKey + "\n" + text.toString());
-                    composerChanged();
-                }
+                publishComposerEdit();
             }
         });
         composer.setOnTouchListener((view, event) -> {
@@ -455,7 +481,8 @@ public final class OrbActivity extends NativeActivity {
     }
 
     public void showOrbComposer(String key, String previous, String text, String hint,
-                                int x, int y, int width, int height, int fontSize, boolean covered) {
+                                int x, int y, int width, int height, int fontSize, boolean covered,
+                                int commandMode, int requestedCursor) {
         runOnUiThread(() -> {
             if (isFinishing() || isDestroyed()) {
                 return;
@@ -468,12 +495,14 @@ public final class OrbActivity extends NativeActivity {
                 updatingComposer = true;
                 try {
                     composer.setText(text);
-                    composer.setSelection(composer.length());
+                    composer.setSelection(requestedCursor < 0 ? composer.length()
+                            : Math.min(requestedCursor, composer.length()));
                 } finally {
                     updatingComposer = false;
                 }
             }
             composerKey = key;
+            composerCommandMode = covered ? 0 : commandMode;
             if (!composerHint.equals(hint) || changedProject) {
                 composerHint = hint;
                 composer.setHint(hint.isEmpty() ? "Ask Codex…" : hint);
@@ -542,6 +571,7 @@ public final class OrbActivity extends NativeActivity {
             composerKey = null;
             composerHint = "";
             composerTextHeight = 0;
+            composerCommandMode = 0;
         });
     }
 

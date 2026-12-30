@@ -1,3 +1,5 @@
+mod commands;
+
 use crate::{
     NavigationIcon, SIDEBAR_ACCENT, desktops, navigation_button, navigation_button_with_radius,
     paint_navigation_icon, save_json,
@@ -121,6 +123,7 @@ impl Permission {
 struct Draft {
     text: String,
     attachments: Vec<Attachment>,
+    references: Vec<commands::Reference>,
     model: String,
     effort: String,
     desktop: Option<String>,
@@ -466,6 +469,7 @@ struct Chat {
     image: Option<(String, egui::TextureHandle)>,
     thumbnails: HashMap<String, Option<egui::TextureHandle>>,
     suggestion: PromptSuggestion,
+    commands: commands::Commands,
     image_request: Option<(u64, String)>,
     image_work: Option<std::sync::mpsc::Receiver<Result<(String, egui::ColorImage), String>>>,
 }
@@ -507,6 +511,7 @@ impl Chat {
             image: None,
             thumbnails: HashMap::new(),
             suggestion: PromptSuggestion::default(),
+            commands: commands::Commands::default(),
             image_request: None,
             image_work: None,
         }
@@ -587,6 +592,7 @@ impl Chat {
 
     fn can_submit(&self, draft: &Draft) -> bool {
         self.joined
+            && commands::goal_draft(&draft.text).is_none()
             && self.pending.is_none()
             && (!draft.text.trim().is_empty() || !draft.attachments.is_empty())
     }
@@ -633,7 +639,7 @@ impl Chat {
                                 "permission":draft.permission}},
                 "desktop":draft.desktop,
                 "orbDesktop":draft.permission == Permission::Full && draft.desktop.is_some(),
-                "input":[{"type":"text","text":draft.text,"text_elements":[]}]}
+                "input":commands::message_input(draft)}
         });
         if self
             .stream
@@ -659,6 +665,7 @@ impl Chat {
         self.turn = None;
         self.joined = false;
         self.suggestion = PromptSuggestion::default();
+        self.commands.reset_connection();
         self.last_join_frame = None;
         self.replay_started = false;
         self.inventory_requested = false;
@@ -907,6 +914,8 @@ impl Chat {
                     if error.is_none() {
                         if draft.text == text {
                             draft.text.clear();
+                            draft.references.clear();
+                            self.commands.edited("", None);
                         }
                         draft.attachments.retain(|file| {
                             let accepted = files.contains(&file.id);
@@ -1036,21 +1045,32 @@ impl Projects {
                 chat.error = Some(format!("Couldn’t read {} selected file(s).", picked.failed));
             }
         }
-        if let Ok(Some((key, text))) = self.composer.take_edit(activity) {
-            let draft = self.saved.drafts.entry(key).or_default();
-            if draft.text != text {
-                draft.text = text;
+        if let Ok(Some(edit)) = self.composer.take_edit(activity) {
+            let draft = self.saved.drafts.entry(edit.key.clone()).or_default();
+            let changed = draft.text != edit.text;
+            if changed {
+                draft.text = edit.text;
+                draft.references.retain(|entry| entry.retained(&draft.text));
+            }
+            if let Some(chat) = &mut self.chat
+                && chat.selected.key() == edit.key
+            {
+                chat.commands.edited(&draft.text, edit.cursor);
+            }
+            if changed {
                 self.save();
             }
         }
         if let Ok(Some(action)) = self.composer.take_hint_action(activity)
             && let Some((key, action)) = action.split_once('\n')
-            && action == "dismiss"
             && let Some(chat) = &mut self.chat
             && chat.selected.key() == key
-            && !chat.suggestion.hint.is_empty()
         {
-            chat.suggestion = PromptSuggestion::default();
+            if action == "dismiss" {
+                chat.suggestion = PromptSuggestion::default();
+            } else {
+                chat.commands.native_action(action);
+            }
         }
     }
 
@@ -1064,6 +1084,7 @@ impl Projects {
             let font_size = egui::TextStyle::Body
                 .resolve(&ctx.style_of(ctx.theme()))
                 .size;
+            let requested_cursor = chat.commands.requested_cursor.take();
             self.composer.show(
                 activity,
                 &key,
@@ -1078,6 +1099,8 @@ impl Projects {
                 font_size,
                 pick_files,
                 covered,
+                chat.commands.mode(),
+                requested_cursor,
             )
         } else {
             self.composer.hide(activity)
@@ -1184,6 +1207,13 @@ impl Projects {
             let draft = self.saved.drafts.entry(chat.selected.key()).or_default();
             let before = (draft.text.len(), draft.attachments.len());
             chat.poll(draft, link);
+            chat.commands.poll(
+                &chat.selected.host,
+                &chat.selected.project.root,
+                &chat.selected.project.pid,
+                chat.joined,
+                draft,
+            );
             chat.poll_usage();
             chat.poll_suggestion(draft);
             if let Some(result) = chat
@@ -1203,7 +1233,9 @@ impl Projects {
                 }
             }
             ctx.request_repaint_after(Duration::from_millis(if chat.running { 55 } else { 300 }));
-            if (draft.text.len(), draft.attachments.len()) != before {
+            if (draft.text.len(), draft.attachments.len()) != before
+                || std::mem::take(&mut chat.commands.draft_changed)
+            {
                 self.save();
             }
         }
@@ -1322,6 +1354,7 @@ impl Projects {
                 draft.attachments.len(),
                 draft.text.len(),
             ) != before
+                || std::mem::take(&mut chat.commands.draft_changed)
             {
                 self.save();
             }
@@ -2359,13 +2392,172 @@ fn project_identity(ui: &mut Ui, title: Rect, chat: &Chat) {
     } else {
         &chat.selected.label
     };
-    paint_header_label(ui, subtitle_rect, visible_label, font_size, color);
+    if subtitle_rect.width() >= 20.0 {
+        paint_header_label(ui, subtitle_rect, visible_label, font_size, color);
+    }
     ui.interact(
         title,
         ui.scope_id().with("project-identity"),
         egui::Sense::hover(),
     )
     .on_hover_text(format!("{name}\n{label} · {status}\n{detail}"));
+}
+
+fn elapsed_goal_time(seconds: u64) -> String {
+    let hours = seconds / 3600;
+    let minutes = seconds / 60 % 60;
+    if hours > 0 {
+        format!("{hours}h {minutes}m")
+    } else {
+        format!("{minutes}m {:02}s", seconds % 60)
+    }
+}
+
+enum GoalRowAction {
+    Open,
+    Update(&'static str),
+}
+
+fn goal_status_row(
+    ui: &mut Ui,
+    row: Rect,
+    goal: commands::GoalSummary<'_>,
+) -> Option<GoalRowAction> {
+    let action_width = if goal.action.is_some() { 44.0 } else { 0.0 };
+    let action_rect = Rect::from_min_size(
+        row.right_top() - vec2(action_width, 0.0),
+        vec2(action_width, row.height()),
+    );
+    let main = row.with_max_x(action_rect.left());
+    let open = ui.interact(main, ui.scope_id().with("chat-goal"), egui::Sense::click());
+    let state = if goal.confirmed {
+        goal.state
+    } else {
+        "Last known"
+    };
+    let label = format!("Open goal · {} · {state}", goal.objective);
+    open.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, open.enabled(), &label));
+    let painter = ui.painter().with_clip_rect(ui.clip_rect().intersect(row));
+    let border = Color32::from_gray(59);
+    painter.rect(
+        row,
+        0,
+        if open.hovered() || open.has_focus() {
+            Color32::from_gray(38)
+        } else {
+            Color32::from_rgb(26, 26, 30)
+        },
+        Stroke::new(1.0, border),
+        egui::StrokeKind::Inside,
+    );
+
+    let target = row.left_center() + vec2(18.0, 0.0);
+    let muted = ui.visuals().weak_text_color();
+    let icon = Stroke::new(1.25, muted);
+    painter.circle_stroke(target, 8.0, icon);
+    painter.circle_stroke(target, 4.4, icon);
+    painter.circle_filled(target, 1.4, muted);
+
+    let right = action_rect.left() - 9.0;
+    let y = row.center().y;
+    let timer = goal.elapsed.map_or_else(|| "—".into(), elapsed_goal_time);
+    let tint = match (goal.confirmed, goal.state) {
+        (true, "Active") => Color32::from_rgb(136, 201, 161),
+        (true, "Paused" | "Blocked") => SIDEBAR_ACCENT,
+        _ => muted,
+    };
+    let status = painter.text(
+        pos2(right, y - 7.0),
+        egui::Align2::RIGHT_CENTER,
+        state,
+        egui::FontId::proportional(11.0),
+        tint,
+    );
+    let time = painter.text(
+        pos2(right, y + 8.0),
+        egui::Align2::RIGHT_CENTER,
+        timer,
+        egui::FontId::monospace(10.0),
+        muted,
+    );
+    let text = Rect::from_min_max(
+        pos2(row.left() + 34.0, row.top()),
+        pos2(status.left().min(time.left()) - 7.0, row.bottom()),
+    );
+    if text.width() > 0.0 {
+        paint_header_label(ui, text.with_max_y(y), "Goal", 10.0, muted);
+        paint_header_label(
+            ui,
+            text.with_min_y(y),
+            goal.objective,
+            13.0,
+            ui.visuals().strong_text_color(),
+        );
+    }
+    if let Some(action) = goal.action {
+        painter.vline(
+            action_rect.left(),
+            row.top() + 7.0..=row.bottom() - 7.0,
+            Stroke::new(1.0, border),
+        );
+        let label = if action == "pause" {
+            "Pause goal"
+        } else {
+            "Resume goal"
+        };
+        let button = ui
+            .add_enabled_ui(goal.can_update, |ui| {
+                ui.interact(
+                    action_rect,
+                    ui.scope_id().with("chat-goal-toggle"),
+                    egui::Sense::click(),
+                )
+            })
+            .inner;
+        button
+            .widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, button.enabled(), label));
+        let button_bounds = Rect::from_center_size(action_rect.center(), vec2(29.0, 29.0));
+        painter.rect(
+            button_bounds,
+            0,
+            if button.hovered() || button.has_focus() {
+                Color32::from_gray(44)
+            } else {
+                Color32::from_gray(32)
+            },
+            Stroke::new(1.0, border),
+            egui::StrokeKind::Inside,
+        );
+        let center = button_bounds.center();
+        let stroke = Stroke::new(
+            1.6,
+            if button.enabled() {
+                ui.visuals().strong_text_color()
+            } else {
+                muted
+            },
+        );
+        if action == "pause" {
+            for x in [-2.5, 2.5] {
+                painter.line_segment([center + vec2(x, -5.0), center + vec2(x, 5.0)], stroke);
+            }
+        } else {
+            painter.add(egui::Shape::closed_line(
+                vec![
+                    center + vec2(-3.0, -5.0),
+                    center + vec2(5.0, 0.0),
+                    center + vec2(-3.0, 5.0),
+                ],
+                stroke,
+            ));
+        }
+        if button.on_hover_text(label).clicked() {
+            return Some(GoalRowAction::Update(action));
+        }
+    }
+    open.on_hover_text(label)
+        .clicked()
+        .then_some(GoalRowAction::Open)
 }
 
 fn paint_header_label(ui: &Ui, rect: Rect, label: &str, size: f32, color: Color32) {
@@ -2597,15 +2789,81 @@ fn chat_view(
             0.0
         };
     let composer_top = (bottom - composer_height).max(bar.top());
+    let mut above_composer = composer_top;
+    if let Some(goal) = chat.commands.goal_summary() {
+        let row = Rect::from_min_max(
+            pos2(bar.left(), composer_top - 48.0),
+            pos2(bar.right(), composer_top - 4.0),
+        );
+        if row.top() >= bounds.top() {
+            above_composer = row.top();
+            match goal_status_row(ui, row, goal) {
+                Some(GoalRowAction::Open) => chat.commands.open_goal_panel(&draft.text),
+                Some(GoalRowAction::Update(action)) => chat.commands.request_goal(
+                    &chat.selected.host,
+                    &chat.selected.project.root,
+                    &chat.selected.project.pid,
+                    action,
+                    "",
+                ),
+                None => {}
+            }
+        }
+    }
     let history_top = if chat.joined {
         bounds.top()
     } else {
         connection_strip(ui, chat, bounds, detail, busy)
     };
+    let panel_limit = if chat.commands.mode() == 2 {
+        244.0
+    } else {
+        157.0
+    };
+    if !chat.commands.goal_modal
+        && chat.commands.mode() != 0
+        && ui.input(|input| {
+            input.pointer.any_pressed()
+                && input.pointer.interact_pos().is_some_and(|point| {
+                    bounds.contains(point) && point.y < above_composer - panel_limit
+                })
+        })
+    {
+        chat.commands.dismiss();
+    }
+    let command_height = if !chat.commands.goal_modal
+        && chat.commands.mode() != 0
+        && ui.is_enabled()
+        && chat.image.is_none()
+    {
+        (above_composer - history_top - 4.0).clamp(0.0, panel_limit)
+    } else {
+        0.0
+    };
     let history = Rect::from_min_max(
         pos2(bar.left(), history_top + 4.0),
-        pos2(bar.right(), composer_top - 4.0),
+        pos2(bar.right(), above_composer - 4.0 - command_height),
     );
+    if command_height >= 42.0 {
+        let panel = Rect::from_min_max(
+            pos2(bar.left(), above_composer - command_height),
+            pos2(bar.right(), above_composer - 4.0),
+        );
+        if let Some(action) = chat.commands.show(ui, panel, draft, chat.joined) {
+            match action {
+                commands::Action::Goal(action) => chat.commands.request_goal(
+                    &chat.selected.host,
+                    &chat.selected.project.root,
+                    &chat.selected.project.pid,
+                    action,
+                    commands::goal_draft(&draft.text).unwrap_or(""),
+                ),
+                commands::Action::Runner(op) => {
+                    chat.send(json!({"op":op}));
+                }
+            }
+        }
+    }
     let mut preview = None;
     if !chat.joined
         && busy
@@ -2885,6 +3143,20 @@ fn chat_view(
                 });
         },
     );
+    if chat.commands.goal_modal && ui.is_enabled() && chat.image.is_none() {
+        *composer_rect = None;
+        if let Some(commands::Action::Goal(action)) =
+            chat.commands.show(ui, bounds, draft, chat.joined)
+        {
+            chat.commands.request_goal(
+                &chat.selected.host,
+                &chat.selected.project.root,
+                &chat.selected.project.pid,
+                action,
+                commands::goal_draft(&draft.text).unwrap_or(""),
+            );
+        }
+    }
 }
 
 fn composer_status(ui: &mut Ui, chat: &mut Chat, draft: &mut Draft, ready: bool, height: f32) {
