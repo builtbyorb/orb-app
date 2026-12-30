@@ -1398,7 +1398,7 @@ impl Projects {
                             } else {
                                 ink
                             };
-                            paint_project_refresh(ui, refresh.center(), color);
+                            paint_refresh(ui, refresh.center(), color);
                             if reload.on_hover_text("Refresh projects").clicked() {
                                 entry.request(host, "catalog");
                             }
@@ -2016,7 +2016,7 @@ fn paint_project_server(ui: &Ui, center: egui::Pos2, color: Color32) {
     }
 }
 
-fn paint_project_refresh(ui: &Ui, center: egui::Pos2, color: Color32) {
+pub(super) fn paint_refresh(ui: &Ui, center: egui::Pos2, color: Color32) {
     let stroke = Stroke::new(1.3, color);
     for offset in [0.0, std::f32::consts::PI] {
         let points: Vec<_> = (0..=10)
@@ -3206,7 +3206,7 @@ fn short_model_label(label: &str) -> &str {
     label.strip_prefix("gpt-").unwrap_or(label)
 }
 
-fn square_popup_frame(ui: &Ui) -> Frame {
+pub(super) fn square_popup_frame(ui: &Ui) -> Frame {
     Frame::popup(ui.style())
         .corner_radius(0)
         .inner_margin(8)

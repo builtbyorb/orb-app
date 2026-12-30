@@ -56,184 +56,356 @@ pub(super) fn inventory(host: &str) -> Option<Inventory> {
     crate::servers::native_json(|buf, size| unsafe { OrbDesktopsStatus(host.as_ptr(), buf, size) })
 }
 
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum DesktopFilter {
+    #[default]
+    All,
+    Running,
+    Stopped,
+}
+
+impl DesktopFilter {
+    fn includes(self, desktop: &Desktop) -> bool {
+        match self {
+            Self::All => true,
+            Self::Running => desktop.state == "running",
+            Self::Stopped => desktop.state != "running",
+        }
+    }
+}
+
+#[derive(Default)]
+struct DesktopForm {
+    host: String,
+    name: String,
+    pending: bool,
+    error: Option<String>,
+}
+
 #[derive(Default)]
 pub(super) struct Desktops {
     pub viewer: Option<Viewer>,
-    form: Option<(String, String)>,
+    form: Option<DesktopForm>,
     hosts_seen: BTreeSet<String>,
     message: Option<String>,
+    query: String,
+    filter: DesktopFilter,
+}
+
+pub(super) fn search_id() -> egui::Id {
+    egui::Id::unique("desktop-list-search")
 }
 
 impl Desktops {
-    pub fn show(&mut self, ui: &mut Ui, hosts: Vec<(String, String)>) -> bool {
-        if hosts.is_empty() {
+    pub fn has_modal(&self) -> bool {
+        self.form.is_some()
+    }
+
+    pub fn show(&mut self, ui: &mut Ui, safe: Rect, hosts: Vec<(String, String)>) -> bool {
+        if hosts.is_empty() && self.form.is_none() {
             self.hosts_seen.clear();
             ui.label("Connect to a server over SSH to manage its desktops.");
-            return ui.button("Open Servers").clicked();
+            return ui
+                .add(Button::new("Open Servers").corner_radius(0))
+                .clicked();
         }
-        let width = ui.available_width();
-        ui.set_width(width);
-        // Keep the list responsive as remembered SSH sessions reconnect.
         ui.ctx().request_repaint_after(Duration::from_millis(400));
+        ui.set_width(ui.available_width());
         self.hosts_seen
             .retain(|id| hosts.iter().any(|(host, _)| host == id));
-        if let Some(message) = &self.message {
-            ui.colored_label(ACCENT, message);
-        }
-        for (index, (host, name)) in hosts.iter().enumerate() {
-            if index > 0 {
-                ui.add_space(6.0);
-                ui.separator();
-                ui.add_space(6.0);
-            }
-            let status = inventory(host).unwrap_or_default();
-            if ui.is_enabled()
-                && (self.hosts_seen.insert(host.clone()) || status.state == "idle")
-                && (status.state != "working")
-            {
-                request(host, &json!({"op":"list"}));
-            }
-            let busy =
-                status.state == "working" || status.state == "idle" || status.state.is_empty();
-            if host_header(ui, width, host, name, busy, status.state == "ready") {
-                self.form = Some((host.clone(), String::new()));
-            }
-            if let Some((id, text)) = &mut self.form
-                && id == host
-            {
-                let close = ui
-                    .horizontal_wrapped(|ui| {
-                        ui.add(
-                            egui::TextEdit::singleline(text)
-                                .desired_width(120.0)
-                                .hint_text("Desktop name"),
-                        );
-                        let valid = !text.trim().is_empty() && text.trim().len() <= 48;
-                        let create = ui
-                            .add_enabled(valid && !busy, Button::new("Create"))
-                            .clicked();
-                        let cancel = ui.button("Cancel").clicked();
-                        cancel
-                            || (create && request(host, &json!({"op":"create","name":text.trim()})))
-                    })
-                    .inner;
-                if close {
-                    self.form = None;
+        let inventory: Vec<_> = hosts
+            .iter()
+            .map(|(host, name)| {
+                let mut status = inventory(host).unwrap_or_default();
+                if ui.is_enabled()
+                    && (self.hosts_seen.insert(host.clone()) || status.state == "idle")
+                    && status.state != "working"
+                    && request(host, &json!({"op":"list"}))
+                {
+                    status.state = "working".into();
                 }
+                (host, name, status)
+            })
+            .collect();
+
+        let changed =
+            crate::servers::status_search(ui, &mut self.query, search_id(), "Search desktops…");
+        let (controls, _) =
+            ui.allocate_exact_size(vec2(ui.available_width(), 32.0), Sense::hover());
+        let add = Rect::from_min_size(controls.right_top() - vec2(32.0, 0.0), vec2(32.0, 32.0));
+        let mut filters = ui.new_child(
+            UiBuilder::new()
+                .max_rect(controls.with_max_x(add.left() - 6.0))
+                .layout(Layout::top_down(Align::Min)),
+        );
+        let changed = crate::servers::status_segments(
+            &mut filters,
+            &mut self.filter,
+            &[
+                (DesktopFilter::All, "All"),
+                (DesktopFilter::Running, "Running"),
+                (DesktopFilter::Stopped, "Stopped"),
+            ],
+        ) || changed;
+        let default_host = inventory
+            .iter()
+            .find(|(_, _, status)| status.state == "ready");
+        let add_button = desktop_icon_button(ui, add, "New desktop", default_host.is_some());
+        let color = if add_button.enabled() {
+            ACCENT
+        } else {
+            ui.visuals().weak_text_color()
+        };
+        let center = add.center();
+        for axis in [vec2(5.0, 0.0), vec2(0.0, 5.0)] {
+            ui.painter()
+                .line_segment([center - axis, center + axis], Stroke::new(1.5, color));
+        }
+        if add_button.clicked()
+            && let Some((host, _, _)) = default_host
+        {
+            ui.memory_mut(|memory| memory.surrender_focus(search_id()));
+            self.form = Some(DesktopForm {
+                host: (*host).clone(),
+                ..Default::default()
+            });
+        }
+        ui.add_space(5.0);
+        let mut scroll = egui::ScrollArea::vertical()
+            .id_salt("desktop-cards")
+            .auto_shrink([false, true]);
+        if changed {
+            scroll = scroll.vertical_scroll_offset(0.0);
+        }
+        scroll.show(ui, |ui| {
+            if let Some(message) = &self.message {
+                ui.colored_label(ACCENT, message);
             }
-            if busy {
-                ui.horizontal(|ui| {
-                    ui.add(egui::Spinner::new().size(14.0).color(ACCENT));
-                    ui.weak(if status.message.is_empty() {
-                        "Loading desktops…"
-                    } else {
-                        &status.message
-                    });
-                });
-            } else if status.state == "error" {
-                ui.colored_label(ACCENT, &status.message);
-            } else if status.items.is_empty() {
-                ui.weak("No desktops on this server.");
-            }
-            for desktop in status.items {
-                let running = desktop.state == "running";
-                if desktop_card(ui, width, host, &desktop, running, !busy) {
-                    if running {
-                        match Viewer::open(host, name, &desktop, ui.ctx()) {
-                            Some(viewer) => {
-                                self.viewer = Some(viewer);
-                                self.message = None;
-                            }
-                            None => {
+            let query = self.query.trim().to_lowercase();
+            let filtering = !query.is_empty() || self.filter != DesktopFilter::All;
+            let mut shown = false;
+            for (host, name, status) in &inventory {
+                let host_matches = name.to_lowercase().contains(&query);
+                let items: Vec<_> = status
+                    .items
+                    .iter()
+                    .filter(|desktop| {
+                        self.filter.includes(desktop)
+                            && (host_matches || desktop.name.to_lowercase().contains(&query))
+                    })
+                    .collect();
+                let busy = matches!(status.state.as_str(), "" | "idle" | "working");
+                if filtering
+                    && items.is_empty()
+                    && !(host_matches && (busy || status.state == "error"))
+                {
+                    continue;
+                }
+                if shown {
+                    ui.add_space(6.0);
+                    ui.separator();
+                    ui.add_space(6.0);
+                }
+                shown = true;
+                ui.push_id(*host, |ui| {
+                    host_header(ui, host, name, busy);
+                    if busy {
+                        ui.horizontal(|ui| {
+                            ui.add(egui::Spinner::new().size(14.0).color(ACCENT));
+                            ui.weak(if status.message.is_empty() {
+                                "Loading desktops…"
+                            } else {
+                                &status.message
+                            });
+                        });
+                    } else if status.state == "error" {
+                        ui.colored_label(ACCENT, &status.message);
+                    } else if status.items.is_empty() {
+                        ui.weak("No desktops on this server.");
+                    }
+                    for desktop in items {
+                        let running = desktop.state == "running";
+                        if desktop_card(ui, ui.available_width(), host, desktop, running, !busy) {
+                            if running {
+                                match Viewer::open(host, name, desktop, ui.ctx()) {
+                                    Some(viewer) => {
+                                        self.viewer = Some(viewer);
+                                        self.message = None;
+                                    }
+                                    None => {
+                                        self.message = Some(
+                                            "Couldn’t open the desktop. Check the SSH connection."
+                                                .into(),
+                                        )
+                                    }
+                                }
+                            } else if !request(host, &json!({"op":"start","id":desktop.id})) {
                                 self.message = Some(
-                                    "Couldn’t open the desktop. Check the SSH connection.".into(),
-                                )
+                                    "Couldn’t start the desktop. Refresh and try again.".into(),
+                                );
                             }
                         }
-                    } else {
-                        request(host, &json!({"op":"start","id":desktop.id}));
+                        ui.add_space(6.0);
                     }
-                }
-                ui.add_space(6.0);
+                });
             }
+            if !shown {
+                ui.weak("No desktops match your search or filter.");
+            }
+        });
+        if let Some(form) = &mut self.form
+            && create_desktop_modal(ui, safe, form, &inventory)
+        {
+            self.form = None;
         }
         false
     }
 }
 
-fn host_header(ui: &mut Ui, width: f32, host: &str, name: &str, busy: bool, ready: bool) -> bool {
-    let (row, _) = ui.allocate_exact_size(vec2(width, 44.0), Sense::hover());
-    let create = Rect::from_min_size(
-        pos2(row.right() - 103.0, row.top() + 2.0),
-        vec2(103.0, 40.0),
-    );
-    let refresh = Rect::from_min_size(pos2(create.left() - 36.0, create.top()), vec2(30.0, 40.0));
+fn host_header(ui: &mut Ui, host: &str, name: &str, busy: bool) {
+    let (row, _) = ui.allocate_exact_size(vec2(ui.available_width(), 30.0), Sense::hover());
+    let refresh = Rect::from_center_size(row.right_center() - vec2(15.0, 0.0), vec2(30.0, 30.0));
     let name_rect = Rect::from_min_max(row.min, pos2(refresh.left() - 6.0, row.bottom()));
-    // The row above owns the layout slot. Placing its children must leave the parent cursor alone.
     let mut title = ui.new_child(
         UiBuilder::new()
-            .id_salt((host, "heading"))
             .max_rect(name_rect)
             .layout(Layout::left_to_right(Align::Center)),
     );
     title.set_clip_rect(ui.clip_rect().intersect(name_rect));
     title
-        .add(egui::Label::new(RichText::new(name).size(16.0).strong()).truncate())
+        .add(egui::Label::new(RichText::new(name).strong()).truncate())
         .on_hover_text(name);
-
-    let create_ui = UiBuilder::new()
-        .id_salt((host, "new desktop"))
-        .max_rect(create);
-    let mut create_ui = ui.new_child(if ready {
-        create_ui
-    } else {
-        create_ui.disabled()
-    });
-    let new_desktop = create_ui
-        .place(
-            create,
-            Button::new(RichText::new("+ New desktop").size(12.0)),
-        )
-        .clicked();
-
-    let refresh_ui = UiBuilder::new()
-        .id_salt((host, "refresh"))
-        .max_rect(refresh);
-    let refresh_ui = ui.new_child(if busy {
-        refresh_ui.disabled()
-    } else {
-        refresh_ui
-    });
-    let response = refresh_ui.interact(refresh, refresh_ui.scope_id(), Sense::click());
-    response
-        .widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, !busy, "Refresh desktops"));
-    if response.hovered() {
-        ui.painter()
-            .rect_filled(refresh, 6.0, Color32::from_gray(42));
-    }
-    let center = refresh.center();
-    let color = if busy {
-        ui.visuals().weak_text_color()
-    } else {
+    let refresh_button = desktop_icon_button(ui, refresh, "Refresh desktops", !busy);
+    let color = if refresh_button.enabled() {
         ui.visuals().text_color()
+    } else {
+        ui.visuals().weak_text_color()
     };
-    let stroke = Stroke::new(1.4, color);
-    let arc = (0..15)
-        .map(|step| {
-            let angle = 0.42 + step as f32 * 5.1 / 14.0;
-            center + vec2(angle.cos(), angle.sin()) * 6.0
-        })
-        .collect::<Vec<_>>();
-    let tip = arc[14];
-    ui.painter().add(egui::Shape::line(arc, stroke));
-    ui.painter()
-        .line_segment([tip, tip - vec2(4.0, 0.0)], stroke);
-    ui.painter()
-        .line_segment([tip, tip - vec2(0.0, 4.0)], stroke);
-    if response.clicked() {
+    crate::projects::paint_refresh(ui, refresh.center(), color);
+    if refresh_button.clicked() {
         request(host, &json!({"op":"list"}));
     }
-    new_desktop
+}
+
+fn desktop_icon_button(ui: &mut Ui, rect: Rect, label: &str, enabled: bool) -> egui::Response {
+    let child = UiBuilder::new().max_rect(rect);
+    let action = ui.new_child(if enabled { child } else { child.disabled() });
+    let response = action.interact(rect, action.scope_id().with(label), Sense::click());
+    response
+        .widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, response.enabled(), label));
+    let fill = Color32::from_gray(if response.hovered() || response.has_focus() {
+        45
+    } else {
+        34
+    });
+    ui.painter().rect(
+        rect,
+        0,
+        fill,
+        Stroke::new(1.0, Color32::from_gray(55)),
+        egui::StrokeKind::Inside,
+    );
+    response.on_hover_text(label)
+}
+
+fn create_desktop_modal(
+    ui: &Ui,
+    safe: Rect,
+    form: &mut DesktopForm,
+    hosts: &[(&String, &String, Inventory)],
+) -> bool {
+    let current = hosts.iter().find(|(id, _, _)| *id == &form.host);
+    if form.pending {
+        match current.map(|(_, _, status)| status.state.as_str()) {
+            Some("ready") => return true,
+            Some("error") => {
+                form.pending = false;
+                form.error = current.map(|(_, _, status)| status.message.clone());
+            }
+            Some("working") => {}
+            _ => {
+                form.pending = false;
+                form.error = Some("SSH disconnected before Orb could confirm creation.".into());
+            }
+        }
+    }
+
+    let ctx = ui.ctx();
+    let id = egui::Id::unique("create-desktop-modal");
+    let width = (safe.width() - 56.0).clamp(140.0, 340.0);
+    let modal = egui::Modal::new(id)
+        .area(egui::Modal::default_area(id).anchor(Align2::CENTER_CENTER, safe.center() - ctx.content_rect().center()))
+        .frame(crate::projects::square_popup_frame(ui).inner_margin(13))
+        .show(ctx, |ui| {
+            ui.set_width(width);
+            ui.heading(RichText::new("New desktop").color(ui.visuals().strong_text_color()));
+            ui.separator();
+            ui.weak("Server");
+            let label = current.map_or("Choose a server", |(_, name, _)| name.as_str());
+            let button = ui.add_enabled(!form.pending && !hosts.is_empty(), Button::new(label)
+                .corner_radius(0).right_text("⌄").min_size(vec2(width, 34.0)).truncate());
+            egui::Popup::menu(&button).width(width).frame(crate::projects::square_popup_frame(ui)).show(|ui| {
+                egui::ScrollArea::vertical().max_height(132.0).show(ui, |ui| {
+                    for (id, name, status) in hosts {
+                        if ui.add_enabled(status.state == "ready",
+                            Button::new(name.as_str()).selected(form.host == **id).corner_radius(0)).clicked()
+                        {
+                            form.host.clone_from(id);
+                            form.error = None;
+                            ui.close();
+                        }
+                    }
+                });
+            });
+            ui.weak("Desktop name");
+            if egui::Frame::new()
+                .fill(Color32::from_rgb(25, 25, 28))
+                .stroke(Stroke::new(1.0, Color32::from_gray(69)))
+                .inner_margin(7)
+                .show(ui, |ui| ui.add_enabled(!form.pending, egui::TextEdit::singleline(&mut form.name)
+                    .frame(egui::Frame::NONE).hint_text("e.g. Studio").desired_width(ui.available_width())))
+                .inner.changed()
+            {
+                form.error = None;
+            }
+            let name = form.name.trim();
+            let valid = (1..=48).contains(&name.len())
+                && name.as_bytes()[0].is_ascii_alphanumeric()
+                && name.bytes().all(|byte| byte.is_ascii_alphanumeric() || b"._ -".contains(&byte));
+            let duplicate = current.is_some_and(|(_, _, status)| status.items.iter().any(|desktop| desktop.name == name));
+            let validation = if duplicate {
+                Some("A desktop with that name already exists on this server.")
+            } else if !valid && !form.name.is_empty() {
+                Some("Use 1–48 letters, numbers, spaces, dots, dashes, or underscores. Start with a letter or number.")
+            } else {
+                None
+            };
+            if form.pending {
+                if let Some((_, _, status)) = current {
+                    ui.weak(&status.message);
+                }
+            } else if let Some(error) = form.error.as_deref().or(validation) {
+                ui.colored_label(ACCENT, error);
+            }
+            let ready = current.is_some_and(|(_, _, status)| status.state == "ready" || (status.state == "error" && form.error.is_some()));
+            ui.separator();
+            ui.allocate_ui_with_layout(vec2(width, 32.0), Layout::right_to_left(Align::Center), |ui| {
+                if ui.add_enabled(!form.pending && ready && valid && !duplicate,
+                    Button::new(RichText::new("Create").color(Color32::from_rgb(37, 26, 21)))
+                        .corner_radius(0).fill(ACCENT).min_size(vec2(72.0, 32.0))).clicked()
+                {
+                    form.pending = request(&form.host, &json!({"op":"create","name":name}));
+                    form.error = (!form.pending).then(|| "Couldn’t start creation over SSH. Try again.".into());
+                }
+                ui.add(Button::new(if form.pending { "Hide" } else { "Cancel" })
+                    .corner_radius(0).min_size(vec2(62.0, 32.0))).clicked()
+            }).inner
+        });
+    let back = ctx.input_mut(|input| input.consume_key(egui::Modifiers::NONE, Key::BrowserBack));
+    if back && modal.any_popup_open {
+        egui::Popup::close_all(ctx);
+    }
+    modal.inner || modal.should_close() || (back && !modal.any_popup_open)
 }
 
 fn desktop_card(
@@ -247,7 +419,7 @@ fn desktop_card(
     let (card, _) = ui.allocate_exact_size(vec2(width, 60.0), Sense::hover());
     ui.painter().rect(
         card,
-        10.0,
+        0.0,
         Color32::from_rgb(22, 22, 27),
         Stroke::new(1.0, Color32::from_gray(49)),
         egui::StrokeKind::Inside,
@@ -279,7 +451,11 @@ fn desktop_card(
         } else {
             ui.visuals().weak_text_color()
         },
-        if running { "Running" } else { "Stopped" },
+        if running {
+            "● Running"
+        } else {
+            "○ Stopped"
+        },
     );
     let button_ui = UiBuilder::new()
         .id_salt((host, &desktop.id, "action"))
@@ -291,7 +467,10 @@ fn desktop_card(
     });
     let label = if running { "Open" } else { "Start" };
     button_ui
-        .place(button, Button::new(RichText::new(label).color(ACCENT)))
+        .place(
+            button,
+            Button::new(RichText::new(label).color(ACCENT)).corner_radius(0),
+        )
         .clicked()
 }
 

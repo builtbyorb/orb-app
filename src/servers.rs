@@ -859,9 +859,23 @@ fn name_or_ip_matches(peer: &Peer, query: &str) -> bool {
 }
 
 fn server_filters(ui: &mut Ui, query: &mut String, filter: &mut ServerFilter) -> bool {
+    let changed = status_search(ui, query, server_search_id(), "Search servers…");
+    status_segments(
+        ui,
+        filter,
+        &[
+            (ServerFilter::All, "All"),
+            (ServerFilter::Connected, "Connected"),
+            (ServerFilter::Online, "Online"),
+            (ServerFilter::Offline, "Offline"),
+        ],
+    ) || changed
+}
+
+pub(super) fn status_search(ui: &mut Ui, query: &mut String, id: egui::Id, hint: &str) -> bool {
     let width = ui.available_width();
     let border = Stroke::new(1.0, Color32::from_gray(55));
-    let changed = Frame::NONE
+    Frame::NONE
         .fill(Color32::from_rgb(25, 25, 28))
         .stroke(border)
         .inner_margin(Margin::symmetric(8, 4))
@@ -883,8 +897,8 @@ fn server_filters(ui: &mut Ui, query: &mut String, filter: &mut ServerFilter) ->
                     };
                 let field = ui.add(
                     TextEdit::singleline(query)
-                        .id(server_search_id())
-                        .hint_text("Search servers…")
+                        .id(id)
+                        .hint_text(hint)
                         .frame(Frame::NONE)
                         .align(Align2::LEFT_CENTER)
                         .desired_width(input_width.max(1.0))
@@ -904,26 +918,26 @@ fn server_filters(ui: &mut Ui, query: &mut String, filter: &mut ServerFilter) ->
             })
             .inner
         })
-        .inner;
-    let (rect, _) = ui.allocate_exact_size(vec2(width, 32.0), Sense::hover());
+        .inner
+}
+
+pub(super) fn status_segments<T: Copy + PartialEq>(
+    ui: &mut Ui,
+    filter: &mut T,
+    options: &[(T, &str)],
+) -> bool {
+    let border = Stroke::new(1.0, Color32::from_gray(55));
+    let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 32.0), Sense::hover());
     let previous = *filter;
-    let segment_width = rect.width() / 4.0;
-    for (index, (segment, label)) in [
-        (ServerFilter::All, "All"),
-        (ServerFilter::Connected, "Connected"),
-        (ServerFilter::Online, "Online"),
-        (ServerFilter::Offline, "Offline"),
-    ]
-    .into_iter()
-    .enumerate()
-    {
+    let segment_width = rect.width() / options.len() as f32;
+    for (index, &(segment, label)) in options.iter().enumerate() {
         let cell = Rect::from_min_size(
             rect.min + vec2(index as f32 * segment_width, 0.0),
             vec2(segment_width, rect.height()),
         );
         let response = ui.interact(
             cell,
-            ui.scope_id().with(("server-filter", index)),
+            ui.scope_id().with(("status-filter", index)),
             Sense::click(),
         );
         if response.clicked() {
@@ -951,7 +965,7 @@ fn server_filters(ui: &mut Ui, query: &mut String, filter: &mut ServerFilter) ->
         );
     }
     ui.add_space(5.0);
-    changed || previous != *filter
+    previous != *filter
 }
 
 fn server_notice(ui: &mut Ui, state: &TailnetState, peers_ready: bool) -> bool {

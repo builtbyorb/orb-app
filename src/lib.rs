@@ -453,6 +453,7 @@ impl Orb {
             ui.visuals().strong_text_color(),
         );
         let server_page = self.page == Page::Server;
+        let desktops_page = self.page == Page::Desktops;
         let nested = server_page && self.servers.is_nested();
         let leading = Rect::from_center_size(
             pos2(header.left() + 34.0, header.center().y),
@@ -466,8 +467,10 @@ impl Orb {
         } else {
             leading
         };
-        let open_menu = if server_page {
+        let desktop_modal = desktops_page && self.desktops.has_modal();
+        let open_menu = if server_page || desktops_page {
             !drawer_visible
+                && !desktop_modal
                 && navigation_button_with_radius(
                     ui,
                     menu,
@@ -484,6 +487,7 @@ impl Orb {
             return;
         }
         let back_key = !drawer_visible
+            && !desktop_modal
             && ui.input_mut(|input| {
                 input.consume_key(Modifiers::NONE, Key::Escape)
                     || input.consume_key(Modifiers::NONE, Key::BrowserBack)
@@ -496,8 +500,12 @@ impl Orb {
                 return;
             }
         } else if back_key {
-            let search = servers::server_search_id();
-            if server_page && ui.memory(|memory| memory.has_focus(search)) {
+            let search = if desktops_page {
+                desktops::search_id()
+            } else {
+                servers::server_search_id()
+            };
+            if (server_page || desktops_page) && ui.memory(|memory| memory.has_focus(search)) {
                 ui.memory_mut(|memory| memory.surrender_focus(search));
             } else {
                 self.sidebar_open = true;
@@ -520,6 +528,12 @@ impl Orb {
                     }
                     return;
                 }
+                if desktops_page {
+                    if self.desktops.show(ui, safe, self.servers.connected_hosts()) {
+                        self.page = Page::Server;
+                    }
+                    return;
+                }
                 egui::ScrollArea::vertical()
                     .id_salt(title)
                     .auto_shrink([false, true])
@@ -527,12 +541,6 @@ impl Orb {
                         if self.page == Page::Server {
                             if self.servers.show(ui, self.tailnet.state()) {
                                 self.page = Page::Settings;
-                            }
-                            return;
-                        }
-                        if self.page == Page::Desktops {
-                            if self.desktops.show(ui, self.servers.connected_hosts()) {
-                                self.page = Page::Server;
                             }
                             return;
                         }
