@@ -2273,7 +2273,7 @@ fn chat_view(
     composer_rect: &mut Option<(Rect, bool)>,
 ) {
     let bounds = ui.max_rect();
-    let (status, detail, busy) = chat_status(chat);
+    let (_, detail, busy) = chat_status(chat);
     let bar = bounds.shrink2(vec2(12.0, 0.0));
     let hint = chat.suggested_prompt(draft);
     let hint_height = hint.map_or(0.0, |hint| {
@@ -2318,11 +2318,25 @@ fn chat_view(
             0.0
         };
     let composer_top = (bottom - composer_height).max(bar.top());
+    let history_top = if chat.joined {
+        bounds.top()
+    } else {
+        connection_strip(ui, chat, bounds, detail, busy)
+    };
     let history = Rect::from_min_max(
-        pos2(bar.left(), bar.top() + 4.0),
+        pos2(bar.left(), history_top + 4.0),
         pos2(bar.right(), composer_top - 4.0),
     );
     let mut preview = None;
+    if !chat.joined
+        && busy
+        && chat.messages.is_empty()
+        && chat.queue.is_empty()
+        && chat.error.is_none()
+        && !save_error
+    {
+        chat_placeholders(ui, history);
+    }
     if history.height() > 8.0 {
         ui.scope_builder(
             UiBuilder::new()
@@ -2347,9 +2361,7 @@ fn chat_view(
                     .scroll_source(egui::scroll_area::ScrollSource::ALL)
                     .show_viewport(ui, |ui, viewport| {
                         let origin = ui.next_widget_position().y;
-                        if !chat.joined {
-                            connection_card(ui, chat, status, detail, busy);
-                        } else if chat.messages.is_empty() {
+                        if chat.joined && chat.messages.is_empty() {
                             ui.weak("Ask Codex about this project.");
                         }
                         render_visible_messages(ui, chat, viewport, origin, &mut preview);
@@ -2858,32 +2870,100 @@ fn chat_status(chat: &Chat) -> (&'static str, &'static str, bool) {
     }
 }
 
-fn connection_card(ui: &mut Ui, chat: &mut Chat, title: &str, detail: &str, busy: bool) {
-    Frame::new()
-        .fill(Color32::from_rgb(33, 32, 37))
-        .corner_radius(10)
-        .inner_margin(12)
-        .show(ui, |ui| {
-            ui.horizontal(|ui| {
-                if busy {
-                    ui.add(egui::Spinner::new().size(15.0).color(SIDEBAR_ACCENT));
-                }
-                ui.strong(title);
-            });
-            ui.label(detail);
-            if chat.replay_started && !chat.messages.is_empty() {
-                ui.weak(format!("{} messages loaded", chat.messages.len()));
+fn connection_strip(ui: &mut Ui, chat: &mut Chat, bounds: Rect, detail: &str, busy: bool) -> f32 {
+    let error = chat
+        .connection_error
+        .as_deref()
+        .filter(|_| chat.link == ProjectLink::Connected);
+    let can_retry = error.is_some() && chat.stream.is_none();
+    let mut retry = false;
+    let strip = ui
+        .scope_builder(
+            UiBuilder::new()
+                .max_rect(bounds)
+                .layout(Layout::top_down(Align::Min)),
+            |ui| {
+                Frame::new()
+                    .fill(Color32::from_rgb(27, 27, 31))
+                    .inner_margin(egui::Margin::symmetric(12, 5))
+                    .show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.horizontal(|ui| {
+                            if busy {
+                                ui.add(egui::Spinner::new().size(12.0).color(SIDEBAR_ACCENT));
+                            }
+                            let message = if can_retry {
+                                "Reconnecting to Codex…"
+                            } else {
+                                detail
+                            };
+                            if can_retry {
+                                let width = (ui.available_width() - 66.0).max(1.0);
+                                ui.add_sized([width, 18.0], egui::Label::new(message).truncate());
+                                retry = ui
+                                    .add(Button::new("Retry now").small().corner_radius(0))
+                                    .clicked();
+                            } else {
+                                ui.add(egui::Label::new(message).wrap());
+                            }
+                        });
+                        if let Some(error) = error {
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(error).small().color(SIDEBAR_ACCENT),
+                                )
+                                .wrap(),
+                            );
+                        }
+                    });
+            },
+        )
+        .response
+        .rect;
+    ui.painter().hline(
+        strip.x_range(),
+        strip.bottom(),
+        Stroke::new(1.0, Color32::from_gray(46)),
+    );
+    if retry {
+        chat.retry_at = Instant::now();
+        ui.request_repaint();
+    }
+    strip.bottom()
+}
+
+fn chat_placeholders(ui: &Ui, history: Rect) {
+    if history.height() < 16.0 {
+        return;
+    }
+    let painter = ui.painter().with_clip_rect(history);
+    let mut y = history.top() + 13.0;
+    for (right, lengths) in [
+        (false, &[0.50, 0.38, 0.22][..]),
+        (true, &[0.31, 0.25][..]),
+        (false, &[0.47, 0.34, 0.22][..]),
+        (true, &[0.31, 0.24][..]),
+        (false, &[0.51, 0.36, 0.25][..]),
+    ] {
+        for length in lengths {
+            if y + 7.0 > history.bottom() {
+                return;
             }
-            if chat.link == ProjectLink::Connected
-                && let Some(error) = &chat.connection_error
-            {
-                ui.colored_label(SIDEBAR_ACCENT, error);
-                if chat.stream.is_none() && ui.button("Retry now").clicked() {
-                    chat.retry_at = Instant::now();
-                    ui.ctx().request_repaint();
-                }
-            }
-        });
+            let width = history.width() * length;
+            let x = if right {
+                history.right() - width
+            } else {
+                history.left()
+            };
+            painter.rect_filled(
+                Rect::from_min_size(pos2(x, y), vec2(width, 6.0)),
+                3.0,
+                Color32::from_gray(47),
+            );
+            y += 12.0;
+        }
+        y += 16.0;
+    }
 }
 
 fn render_visible_messages(
