@@ -15,10 +15,12 @@ import sys
 import threading
 import time
 import uuid
+from urllib.parse import unquote
 
 HOME = pathlib.Path.home()
 SHARE = pathlib.Path(os.environ.get("XDG_DATA_HOME", HOME / ".local/share"))
 RUNNER = SHARE / "pip-runner"
+ARTIFACTS = pathlib.Path("/mnt/data")
 os.environ["PATH"] += os.pathsep + os.pathsep.join(str(HOME / path) for path in (
     ".local/bin", ".codex/packages/standalone/current/bin", ".npm-global/bin", ".cargo/bin"
 ))
@@ -54,18 +56,17 @@ def connect_runner(runner):
                 time.sleep(0.1)
 
 
-def chat_media(pid, media_id):
-    if not PROJECT.fullmatch(pid) or not PROJECT.fullmatch(media_id):
-        raise ValueError("Invalid image reference.")
+def read_chat_image(base, parts):
     limit = 32 * 1024 * 1024
-    directory = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
     with ExitStack() as stack:
-        archive = os.open(RUNNER / "media", directory)
-        stack.callback(os.close, archive)
-        project = os.open(pid, directory, dir_fd=archive)
-        stack.callback(os.close, project)
+        flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+        directory = os.open(base, flags)
+        stack.callback(os.close, directory)
+        for part in parts[:-1]:
+            directory = os.open(part, flags, dir_fd=directory)
+            stack.callback(os.close, directory)
         image = stack.enter_context(os.fdopen(os.open(
-            media_id, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=project
+            parts[-1], os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory
         ), "rb"))
         details = os.fstat(image.fileno())
         if not stat.S_ISREG(details.st_mode):
@@ -76,6 +77,25 @@ def chat_media(pid, media_id):
     if len(data) > limit:
         raise ValueError("This image is too large to preview.")
     return dict(image=base64.b64encode(data).decode("ascii"))
+
+
+def chat_media(pid, media_id):
+    if not PROJECT.fullmatch(pid) or not PROJECT.fullmatch(media_id):
+        raise ValueError("Invalid image reference.")
+    return read_chat_image(RUNNER / "media", [pid, media_id])
+
+
+def chat_artifact(url):
+    prefix = "/mnt/data/"
+    path = unquote(url.split("#", 1)[0].split("?", 1)[0], errors="strict")
+    if not path.startswith(prefix):
+        raise ValueError("Invalid image reference.")
+    parts = path[len(prefix):].split("/")
+    if any(part in ("", ".", "..") or "\0" in part for part in parts):
+        raise ValueError("Invalid image reference.")
+    if pathlib.Path(parts[-1]).suffix.lower() not in (".png", ".jpg", ".jpeg", ".webp", ".gif"):
+        raise ValueError("This image format is unsupported.")
+    return read_chat_image(ARTIFACTS, parts)
 
 
 def install(files):
@@ -595,9 +615,10 @@ def main():
     if mode == "completed_turns":
         emit(completed_turns(req["turns"]))
         return
-    if mode == "chat_media":
+    if mode in ("chat_media", "chat_artifact"):
         try:
-            emit(chat_media(req["pid"], req["id"]))
+            emit(chat_media(req["pid"], req["id"]) if mode == "chat_media"
+                 else chat_artifact(req["url"]))
         except OSError:
             emit(dict(error="This image is unavailable on the server."))
         return

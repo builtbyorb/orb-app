@@ -315,7 +315,12 @@ struct Message {
     #[serde(skip)]
     measured_height: Option<f32>,
     #[serde(skip)]
-    formatted: Option<String>,
+    formatted: Option<ChatMarkdown>,
+}
+
+struct ChatMarkdown {
+    text: String,
+    images: Vec<String>,
 }
 
 #[derive(Deserialize)]
@@ -688,7 +693,11 @@ impl Chat {
 
     fn request_image(&mut self, ctx: &egui::Context, id: String) {
         let host = self.selected.host.clone();
-        let request = json!({"mode":"chat_media","pid":self.selected.project.pid,"id":id});
+        let request = if id.starts_with("/mnt/data/") {
+            json!({"mode":"chat_artifact","url":id})
+        } else {
+            json!({"mode":"chat_media","pid":self.selected.project.pid,"id":id})
+        };
         let ctx = ctx.clone();
         let (tx, result) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
@@ -3563,11 +3572,25 @@ fn render_visible_messages(
         let start = ui.next_widget_position().y;
         ui.push_id(egui::Id::unique(&row.id), |ui| {
             message_row(ui, row, &mut chat.markdown);
+            if let Some(formatted) = &row.formatted {
+                for path in &formatted.images {
+                    let name = path.rsplit('/').next().unwrap_or("Chat image");
+                    render_chat_image(
+                        ui,
+                        (path, name),
+                        &chat.archived_images,
+                        chat.image_transfer.as_ref(),
+                        chat.joined,
+                        &mut chat.image,
+                        preview,
+                    );
+                }
+            }
             for file in row.files.iter().flatten() {
                 if file.archived_image() {
                     render_chat_image(
                         ui,
-                        file,
+                        (&file.id, &file.name),
                         &chat.archived_images,
                         chat.image_transfer.as_ref(),
                         chat.joined,
@@ -3591,7 +3614,7 @@ fn render_visible_messages(
 
 fn render_chat_image(
     ui: &mut Ui,
-    file: &Media,
+    (id, name): (&str, &str),
     images: &HashMap<String, Result<egui::TextureHandle, String>>,
     transfer: Option<&ImageTransfer>,
     connected: bool,
@@ -3599,7 +3622,7 @@ fn render_chat_image(
     request: &mut Option<String>,
 ) {
     let size = vec2(ui.available_width().min(320.0), 166.0);
-    let Some(available) = images.get(&file.id) else {
+    let Some(available) = images.get(id) else {
         let (rect, _) = ui.allocate_exact_size(size, egui::Sense::hover());
         if ui.is_rect_visible(rect) {
             let text = if connected {
@@ -3616,7 +3639,7 @@ fn render_chat_image(
                 ui.visuals().weak_text_color(),
             );
             if connected && transfer.is_none() && request.is_none() {
-                *request = Some(file.id.clone());
+                *request = Some(id.to_owned());
             }
         }
         return;
@@ -3634,8 +3657,8 @@ fn render_chat_image(
                     Color32::WHITE,
                 );
             }
-            if response.on_hover_text(&file.name).clicked() {
-                *viewer = Some((file.name.clone(), texture.clone()));
+            if response.on_hover_text(name).clicked() {
+                *viewer = Some((name.to_owned(), texture.clone()));
             }
         }
         Err(error) => {
@@ -3644,7 +3667,7 @@ fn render_chat_image(
                 .add_enabled(connected && transfer.is_none(), Button::new("Retry image"))
                 .clicked()
             {
-                *request = Some(file.id.clone());
+                *request = Some(id.to_owned());
             }
         }
     }
@@ -4040,6 +4063,14 @@ fn message_row(ui: &mut Ui, row: &mut Message, markdown: &mut egui_commonmark::C
         });
         return;
     }
+    if row.role == "assistant" {
+        let formatted = row
+            .formatted
+            .get_or_insert_with(|| prepare_markdown(&row.text));
+        if formatted.text.trim().is_empty() && !formatted.images.is_empty() {
+            return;
+        }
+    }
     let user = row.role == "user";
     let width = ui.available_width() * if user { 0.87 } else { 0.96 };
     let layout = if user {
@@ -4066,11 +4097,10 @@ fn message_row(ui: &mut Ui, row: &mut Message, markdown: &mut egui_commonmark::C
                     ui.visuals().text_color()
                 };
                 if row.role == "assistant" {
-                    let source = row
-                        .formatted
-                        .get_or_insert_with(|| prepare_markdown(&row.text).into_owned());
                     ui.vertical(|ui| {
-                        responsive_markdown(ui, markdown, source);
+                        if let Some(formatted) = &row.formatted {
+                            responsive_markdown(ui, markdown, &formatted.text);
+                        }
                         if !row.text.trim().is_empty() {
                             ui.add_space(3.0);
                             ui.horizontal(|ui| copy_button(ui, "Copy message", &row.text, true));
@@ -4177,44 +4207,52 @@ fn responsive_markdown(ui: &mut Ui, markdown: &mut egui_commonmark::CommonMarkCa
 }
 
 // Match Pip's chat line breaks and linkify bare web URLs outside Markdown links and code.
-fn prepare_markdown(source: &str) -> std::borrow::Cow<'_, str> {
+fn prepare_markdown(source: &str) -> ChatMarkdown {
     use pulldown_cmark::{
         Event, LinkType, Options, Parser, Tag, TagEnd, utils::TextMergeWithOffset,
     };
     if !source.contains(['\n', '!']) && !source.contains("http") {
-        return source.into();
+        return ChatMarkdown {
+            text: source.to_owned(),
+            images: Vec::new(),
+        };
     }
+    let mut images = Vec::new();
     let mut out = String::new();
     let mut at = 0;
     let mut literal = 0;
-    let mut remote_image = false;
     let options = Options::ENABLE_TABLES | Options::ENABLE_FOOTNOTES | Options::ENABLE_TASKLISTS;
     let events = Parser::new_ext(source, options).into_offset_iter();
     for (event, span) in TextMergeWithOffset::new(events) {
         match event {
-            // External Markdown images remain explicit links. Data images render inline.
             Event::Start(Tag::Image {
                 dest_url,
-                link_type: LinkType::Inline,
+                link_type,
                 ..
-            }) if span.start >= at
-                && (dest_url.starts_with("https://") || dest_url.starts_with("http://")) =>
-            {
-                out.push_str(&source[at..span.start]);
-                out.push_str(
-                    source[span.clone()]
-                        .strip_prefix('!')
-                        .unwrap_or(&source[span.clone()]),
-                );
-                at = span.end;
-                remote_image = true;
+            }) if span.start >= at => {
+                let path = dest_url
+                    .strip_prefix("sandbox:")
+                    .or_else(|| dest_url.strip_prefix("file://"))
+                    .unwrap_or(&dest_url);
+                if path.starts_with("/mnt/data/") {
+                    out.push_str(&source[at..span.start]);
+                    at = span.end;
+                    images.push(path.to_owned());
+                } else if link_type == LinkType::Inline
+                    && (dest_url.starts_with("https://") || dest_url.starts_with("http://"))
+                {
+                    // Leave external images as explicit links.
+                    out.push_str(&source[at..span.start]);
+                    out.push_str(
+                        source[span.clone()]
+                            .strip_prefix('!')
+                            .unwrap_or(&source[span.clone()]),
+                    );
+                    at = span.end;
+                }
                 literal += 1;
             }
             Event::Start(Tag::Link { .. } | Tag::Image { .. } | Tag::CodeBlock(_)) => literal += 1,
-            Event::End(TagEnd::Image) if remote_image => {
-                remote_image = false;
-                literal -= 1;
-            }
             Event::End(TagEnd::Link | TagEnd::Image | TagEnd::CodeBlock) => literal -= 1,
             Event::SoftBreak if literal == 0 && span.start >= at => {
                 out.push_str(&source[at..span.start]);
@@ -4265,11 +4303,8 @@ fn prepare_markdown(source: &str) -> std::borrow::Cow<'_, str> {
             _ => {}
         }
     }
-    if at == 0 {
-        return source.into();
-    }
     out.push_str(&source[at..]);
-    out.into()
+    ChatMarkdown { text: out, images }
 }
 
 fn render_markdown(
