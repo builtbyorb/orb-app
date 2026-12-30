@@ -190,12 +190,21 @@ def run_node(source, data, timeout):
     return json.loads(answer.stdout)
 
 
-MODELS = """
+CODEX_QUERY = """
 const Client = require('./codex-client');
-const root = JSON.parse(require('fs').readFileSync(0, 'utf8'));
+const {root, mode} = JSON.parse(require('fs').readFileSync(0, 'utf8'));
 const client = new Client({id:'local'}, root);
-client.models().then(models => console.log(JSON.stringify({models})),
-                     error => console.log(JSON.stringify({error:error.message})))
+const query = mode === 'models'
+  ? client.models().then(models => ({models}))
+  : client.ready.then(() => client.call('account/rateLimits/read')).then(result => {
+      const {primary, secondary} = result.rateLimitsByLimitId?.codex ?? result.rateLimits ?? {};
+      const windows = [primary, secondary].flatMap(window => Number.isFinite(window?.usedPercent)
+        ? [{usedPercent: window.usedPercent, windowDurationMins: window.windowDurationMins}]
+        : []);
+      return {windows};
+    });
+query.then(result => console.log(JSON.stringify(result)),
+           error => console.log(JSON.stringify({error:error.message})))
   .finally(() => client.close());
 """
 
@@ -348,8 +357,8 @@ def main():
         entry = entry or next((p for p in projects if p["root"] == str(root)), None)
         emit(dict(project=entry or dict(pid=str(uuid.uuid5(uuid.NAMESPACE_URL, "orb-project:" + str(root))),
                                        root=str(root), name=root.name or str(root))))
-    elif mode == "models":
-        emit(run_node(MODELS, str(root), 20))
+    elif mode in ("models", "usage"):
+        emit(run_node(CODEX_QUERY, dict(root=str(root), mode=mode), 20))
     elif mode == "suggest":
         if "PROMPT_SUGGESTION" not in globals():
             raise ValueError("Suggestion worker unavailable.")

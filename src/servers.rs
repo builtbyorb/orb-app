@@ -77,8 +77,8 @@ pub(super) enum SavedScreen {
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
 enum ServerFilter {
-    #[default]
     All,
+    #[default]
     Connected,
     Online,
     Offline,
@@ -185,7 +185,7 @@ impl Servers {
             retry_after: BTreeMap::new(),
             feedback,
             query: String::new(),
-            filter: ServerFilter::All,
+            filter: ServerFilter::default(),
         }
     }
 
@@ -617,7 +617,13 @@ impl Servers {
                             show_available(ui, peer, None, !self.sessions.contains_key(&peer.id));
                         }
                         if !has_connected && !has_available && !no_servers {
-                            ui.colored_label(MUTED, "No servers match your search or filter.");
+                            let message =
+                                if self.filter == ServerFilter::Connected && query.is_empty() {
+                                    "No active SSH connections. Select All to see your servers."
+                                } else {
+                                    "No servers match your search or filter."
+                                };
+                            ui.colored_label(MUTED, message);
                         }
                         false
                     })

@@ -1,6 +1,6 @@
 use crate::{
-    NavigationIcon, SIDEBAR_ACCENT, desktops, navigation_button, paint_navigation_icon, save_json,
-    sidebar_trigger,
+    NavigationIcon, SIDEBAR_ACCENT, desktops, navigation_button, navigation_button_with_radius,
+    paint_navigation_icon, save_json,
 };
 use base64::Engine;
 use eframe::egui::{
@@ -165,6 +165,45 @@ struct Catalog {
     stream: Option<Stream>,
     items: Vec<Project>,
     error: Option<String>,
+    expanded: Option<bool>,
+}
+
+impl Catalog {
+    fn request(&mut self, host: &str, mode: &str) {
+        self.stream = Stream::open(host, json!({"mode":mode}));
+        self.error = self
+            .stream
+            .is_none()
+            .then(|| "Couldn’t reach this server over SSH.".into());
+    }
+
+    fn poll(&mut self) {
+        let Some(stream) = &mut self.stream else {
+            return;
+        };
+        match stream.read() {
+            Ok(None) => return,
+            Ok(Some(event)) => {
+                self.error = event["error"].as_str().map(str::to_owned);
+                if let Some(installed) = event["installed"].as_bool() {
+                    self.installed = installed;
+                    self.repair = event["repair"].as_bool().unwrap_or(false);
+                }
+                if let Ok(items) = serde_json::from_value(event["projects"].clone()) {
+                    self.items = items;
+                }
+            }
+            Err(()) => self.error = Some("Couldn’t load projects over SSH.".into()),
+        }
+        self.stream = None;
+    }
+}
+
+struct FolderDialog {
+    host: String,
+    path: String,
+    request: Option<Stream>,
+    error: Option<String>,
 }
 
 #[derive(Default, Deserialize)]
@@ -273,11 +312,34 @@ fn suggestion_context(messages: &[Message]) -> Vec<Value> {
     context
 }
 
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct UsageWindow {
+    used_percent: i32,
+    window_duration_mins: Option<u64>,
+}
+
+impl UsageWindow {
+    fn label(&self) -> String {
+        let remaining = 100 - self.used_percent.clamp(0, 100);
+        let window = match self.window_duration_mins {
+            Some(minutes) if minutes > 0 && minutes % 1440 == 0 => format!("{}d ", minutes / 1440),
+            Some(minutes) if minutes > 0 && minutes % 60 == 0 => format!("{}h ", minutes / 60),
+            Some(minutes) if minutes > 0 => format!("{minutes}m "),
+            _ => String::new(),
+        };
+        format!("{window}{remaining}% left")
+    }
+}
+
 struct Chat {
     selected: Selection,
     stream: Option<Stream>,
     models_stream: Option<Stream>,
     models_error: Option<String>,
+    usage_stream: Option<Stream>,
+    usage_refresh_at: Instant,
+    usage_summary: String,
     tool: Option<(String, bool, Stream)>,
     models: Vec<Model>,
     messages: Vec<Message>,
@@ -316,6 +378,9 @@ impl Chat {
             stream: None,
             models_stream: None,
             models_error: None,
+            usage_stream: None,
+            usage_refresh_at: Instant::now(),
+            usage_summary: String::new(),
             tool: None,
             models: Vec::new(),
             messages: Vec::new(),
@@ -361,6 +426,39 @@ impl Chat {
             .models_stream
             .is_none()
             .then(|| "Couldn’t contact the Codex host.".into());
+    }
+
+    fn poll_usage(&mut self) {
+        if !self.joined {
+            return;
+        }
+        if self.usage_stream.is_none() && Instant::now() >= self.usage_refresh_at {
+            self.usage_stream = self.open("usage");
+            if self.usage_stream.is_none() {
+                self.usage_summary = "Unavailable".into();
+                self.usage_refresh_at = Instant::now() + Duration::from_secs(300);
+            }
+        }
+        let windows = match self.usage_stream.as_mut().map(Stream::read) {
+            Some(Ok(Some(event))) => {
+                serde_json::from_value::<Vec<UsageWindow>>(event["windows"].clone())
+                    .unwrap_or_default()
+            }
+            Some(Err(())) => Vec::new(),
+            _ => return,
+        };
+        self.usage_stream = None;
+        if windows.is_empty() {
+            self.usage_summary = "Unavailable".into();
+            self.usage_refresh_at = Instant::now() + Duration::from_secs(300);
+        } else {
+            self.usage_summary = windows
+                .iter()
+                .map(UsageWindow::label)
+                .collect::<Vec<_>>()
+                .join("  ·  ");
+            self.usage_refresh_at = Instant::now() + Duration::from_secs(120);
+        }
     }
 
     fn model(&self, model: &str) -> Option<&Model> {
@@ -461,6 +559,9 @@ impl Chat {
     fn disconnect(&mut self) {
         self.stream = None;
         self.models_stream = None;
+        self.usage_stream = None;
+        self.usage_refresh_at = Instant::now();
+        self.usage_summary.clear();
         self.tool = None;
         self.pending = None;
         self.running = false;
@@ -783,7 +884,7 @@ pub(super) struct Projects {
     saved: Saved,
     catalog: BTreeMap<String, Catalog>,
     chat: Option<Chat>,
-    folder: Option<(String, String, Option<Stream>)>,
+    folder: Option<FolderDialog>,
     save_error: bool,
     attachment_dir: Option<PathBuf>,
     composer: crate::composer_input::NativeComposer,
@@ -916,6 +1017,7 @@ impl Projects {
             let draft = self.saved.drafts.entry(chat.selected.key()).or_default();
             let before = (draft.text.len(), draft.attachments.len());
             chat.poll(draft, link);
+            chat.poll_usage();
             chat.poll_suggestion(draft);
             if let Some(result) = chat
                 .image_work
@@ -979,8 +1081,19 @@ impl Projects {
                 return;
             }
         } else {
-            let menu = Rect::from_min_size(header.min + vec2(10.0, 3.0), vec2(43.0, 43.0));
-            if sidebar_trigger(ui, menu, drawer) {
+            let menu =
+                Rect::from_center_size(header.left_center() + vec2(30.0, 0.0), vec2(40.0, 38.0));
+            if !drawer
+                && navigation_button_with_radius(
+                    ui,
+                    menu,
+                    NavigationIcon::Menu,
+                    "Open sidebar",
+                    false,
+                    0.0,
+                )
+                && self.folder.is_none()
+            {
                 *sidebar = true;
             }
         }
@@ -1049,11 +1162,83 @@ impl Projects {
                 egui::FontId::proportional(17.0),
                 ui.visuals().strong_text_color(),
             );
-            let body = Rect::from_min_max(
-                pos2(safe.left() + 16.0, header.bottom() + 12.0),
-                safe.max - vec2(16.0, 8.0),
+            let open =
+                Rect::from_center_size(header.right_center() - vec2(30.0, 0.0), vec2(40.0, 38.0));
+            let response = ui
+                .add_enabled_ui(!hosts.is_empty() && self.folder.is_none(), |ui| {
+                    ui.interact(
+                        open,
+                        ui.scope_id().with("open-project-folder"),
+                        egui::Sense::click(),
+                    )
+                })
+                .inner;
+            response.widget_info(|| {
+                egui::WidgetInfo::labeled(
+                    egui::Role::Button,
+                    response.enabled(),
+                    "Open project folder",
+                )
+            });
+            let stroke = Stroke::new(1.0, Color32::from_gray(63));
+            let fill = Color32::from_gray(if response.hovered() || response.has_focus() {
+                43
+            } else {
+                30
+            });
+            ui.painter()
+                .rect(open, 0, fill, stroke, egui::StrokeKind::Inside);
+            let color = if response.enabled() {
+                SIDEBAR_ACCENT
+            } else {
+                Color32::from_gray(112)
+            };
+            paint_project_folder(ui, open.center() - vec2(2.0, 0.0), color);
+            let plus = open.center() + vec2(9.0, 4.0);
+            ui.painter().line_segment(
+                [plus - vec2(3.0, 0.0), plus + vec2(3.0, 0.0)],
+                Stroke::new(1.3, color),
             );
-            ui.scope_builder(UiBuilder::new().max_rect(body), |ui| self.list(ui, hosts));
+            ui.painter().line_segment(
+                [plus - vec2(0.0, 3.0), plus + vec2(0.0, 3.0)],
+                Stroke::new(1.3, color),
+            );
+            if response.on_hover_text("Open project folder").clicked() {
+                let preferred = hosts
+                    .iter()
+                    .find(|(host, _)| {
+                        self.catalog.get(host).is_some_and(|entry| {
+                            entry.installed && entry.expanded.unwrap_or(!entry.items.is_empty())
+                        })
+                    })
+                    .or_else(|| {
+                        hosts.iter().find(|(host, _)| {
+                            self.catalog.get(host).is_some_and(|entry| entry.installed)
+                        })
+                    })
+                    .or_else(|| hosts.first());
+                if let Some((host, _)) = preferred {
+                    self.folder = Some(FolderDialog {
+                        host: host.clone(),
+                        path: String::new(),
+                        request: None,
+                        error: None,
+                    });
+                }
+            }
+            let body = Rect::from_min_max(
+                pos2(safe.left() + 12.0, header.bottom() + 10.0),
+                safe.max - vec2(12.0, 8.0),
+            );
+            ui.scope_builder(
+                UiBuilder::new()
+                    .max_rect(body)
+                    .layout(Layout::top_down(Align::Min)),
+                |ui| self.list(ui, hosts),
+            );
+            if !drawer {
+                self.folder_dialog(ui, safe, hosts);
+            }
         }
     }
 
@@ -1067,137 +1252,421 @@ impl Projects {
         }
         let mut selected = None;
         egui::ScrollArea::vertical()
+            .id_salt("project-folder-list")
             .auto_shrink([false, false])
             .show(ui, |ui| {
                 for (host, label) in hosts {
-                    let entry = self.catalog.entry(host.clone()).or_insert_with(|| Catalog {
-                        stream: Stream::open(host, json!({"mode":"catalog"})),
-                        ..Catalog::default()
+                    let entry = self.catalog.entry(host.clone()).or_insert_with(|| {
+                        let mut entry = Catalog::default();
+                        entry.request(host, "catalog");
+                        entry
                     });
+                    entry.poll();
+                    let open = entry.expanded.unwrap_or(
+                        !entry.items.is_empty()
+                            || (entry.stream.is_none()
+                                && (!entry.installed || entry.error.is_some())),
+                    );
                     ui.push_id(host, |ui| {
-                        ui.horizontal(|ui| {
-                            ui.strong(label);
-                            if ui.small_button("Refresh").clicked() {
-                                entry.stream = Stream::open(host, json!({"mode":"catalog"}));
-                                entry.error = None;
-                            }
-                            if entry.installed && ui.small_button("+ Folder").clicked() {
-                                self.folder = Some((host.clone(), String::new(), None));
-                            }
+                        let (row, _) = ui.allocate_exact_size(
+                            vec2(ui.available_width(), 37.0),
+                            egui::Sense::hover(),
+                        );
+                        let refresh =
+                            Rect::from_min_max(pos2(row.right() - 38.0, row.top()), row.max);
+                        let group = Rect::from_min_max(row.min, pos2(refresh.left(), row.bottom()));
+                        let toggle = ui.interact(
+                            group,
+                            ui.make_persistent_id("host-folders"),
+                            egui::Sense::click(),
+                        );
+                        toggle.widget_info(|| {
+                            egui::WidgetInfo::labeled(
+                                egui::Role::Button,
+                                toggle.enabled(),
+                                format!("{} {label}", if open { "Collapse" } else { "Expand" }),
+                            )
                         });
-                        if let Some(stream) = &mut entry.stream {
-                            match stream.read() {
-                                Ok(Some(event)) => {
-                                    entry.error = event["error"].as_str().map(str::to_owned);
-                                    if let Some(installed) = event["installed"].as_bool() {
-                                        entry.installed = installed;
-                                        entry.repair = event["repair"].as_bool().unwrap_or(false);
-                                    }
-                                    if let Ok(items) =
-                                        serde_json::from_value(event["projects"].clone())
-                                    {
-                                        entry.items = items;
-                                    }
-                                    entry.stream = None;
-                                }
-                                Ok(None) => {
-                                    ui.spinner();
-                                }
-                                Err(()) => {
-                                    entry.error = Some("Couldn’t load projects over SSH.".into());
-                                    entry.stream = None;
-                                }
-                            }
+                        let reload = ui.interact(
+                            refresh,
+                            ui.make_persistent_id("refresh-folders"),
+                            egui::Sense::click(),
+                        );
+                        reload.widget_info(|| {
+                            egui::WidgetInfo::labeled(
+                                egui::Role::Button,
+                                reload.enabled(),
+                                format!("Refresh {label}"),
+                            )
+                        });
+                        let fill = Color32::from_gray(if toggle.hovered() || toggle.has_focus() {
+                            39
+                        } else if open {
+                            32
+                        } else {
+                            25
+                        });
+                        ui.painter().rect(
+                            row,
+                            0,
+                            fill,
+                            Stroke::new(1.0, Color32::from_gray(49)),
+                            egui::StrokeKind::Inside,
+                        );
+                        if open {
+                            ui.painter().vline(
+                                row.left() + 1.0,
+                                row.y_range(),
+                                Stroke::new(2.0, SIDEBAR_ACCENT),
+                            );
                         }
-                        if !entry.installed {
-                            let label = if entry.repair {
-                                "Repair Orb Codex"
+                        let ink = Color32::from_gray(209);
+                        paint_project_chevron(ui, row.left_center() + vec2(14.0, 0.0), open, ink);
+                        paint_project_server(ui, row.left_center() + vec2(35.0, 0.0), ink);
+                        paint_header_label(
+                            ui,
+                            Rect::from_min_max(row.min + vec2(49.0, 0.0), group.max),
+                            label,
+                            14.0,
+                            ink,
+                        );
+                        if entry.stream.is_some() {
+                            ui.put(
+                                Rect::from_center_size(refresh.center(), vec2(15.0, 15.0)),
+                                egui::Spinner::new().size(14.0),
+                            );
+                        } else {
+                            let color = if reload.hovered() || reload.has_focus() {
+                                SIDEBAR_ACCENT
                             } else {
-                                "Install Orb Codex"
+                                ink
                             };
-                            if entry.stream.is_none() && ui.button(label).clicked() {
-                                entry.stream = Stream::open(host, json!({"mode":"install"}));
-                                entry.error = None;
+                            paint_project_refresh(ui, refresh.center(), color);
+                            if reload.on_hover_text("Refresh projects").clicked() {
+                                entry.request(host, "catalog");
                             }
                         }
-                        for project in &entry.items {
-                            if ui
-                                .add_sized([ui.available_width(), 42.0], Button::new(&project.name))
-                                .on_hover_text(&project.root)
-                                .clicked()
-                            {
-                                selected = Some(Selection {
-                                    host: host.clone(),
-                                    label: label.clone(),
-                                    project: project.clone(),
+                        if toggle.clicked() {
+                            entry.expanded = Some(!open);
+                        }
+                        if open {
+                            ui.spacing_mut().item_spacing.y = 0.0;
+                            for project in &entry.items {
+                                ui.push_id(&project.pid, |ui| {
+                                    if project_folder_row(ui, project) {
+                                        selected = Some(Selection {
+                                            host: host.clone(),
+                                            label: label.clone(),
+                                            project: project.clone(),
+                                        });
+                                    }
                                 });
                             }
-                        }
-                        if let Some((folder_host, path, stream)) = &mut self.folder
-                            && folder_host == host
-                        {
-                            ui.add(
-                                egui::TextEdit::singleline(path)
-                                    .hint_text("/path/to/project")
-                                    .desired_width(f32::INFINITY),
-                            );
-                            if ui
-                                .add_enabled(
-                                    path.starts_with('/') && stream.is_none(),
-                                    Button::new("Open chat"),
-                                )
-                                .clicked()
-                            {
-                                *stream = Stream::open(
-                                    host,
-                                    json!({"mode":"register","root":path.trim()}),
-                                );
+                            if let Some(error) = &entry.error {
+                                ui.add_space(5.0);
+                                ui.colored_label(SIDEBAR_ACCENT, error);
                             }
-                            if let Some(response) = stream {
-                                match response.read() {
-                                    Ok(Some(event)) => {
-                                        if let Ok(project) =
-                                            serde_json::from_value(event["project"].clone())
-                                        {
-                                            selected = Some(Selection {
-                                                host: host.clone(),
-                                                label: label.clone(),
-                                                project,
-                                            });
-                                        }
-                                        entry.error = event["error"].as_str().map(str::to_owned);
-                                        *stream = None;
-                                    }
-                                    Ok(None) => {
-                                        ui.spinner();
-                                    }
-                                    Err(()) => {
-                                        entry.error =
-                                            Some("Couldn’t open this folder over SSH.".into());
-                                        *stream = None;
-                                    }
+                            if entry.stream.is_none() && !entry.installed {
+                                let action = if entry.repair {
+                                    "Repair Orb Codex"
+                                } else {
+                                    "Install Orb Codex"
+                                };
+                                ui.add_space(5.0);
+                                if ui.add(Button::new(action).corner_radius(0)).clicked() {
+                                    entry.request(host, "install");
                                 }
+                            } else if entry.items.is_empty()
+                                && entry.stream.is_none()
+                                && entry.error.is_none()
+                            {
+                                ui.add_space(5.0);
+                                ui.weak("No projects yet.");
                             }
                         }
-                        if let Some(error) = &entry.error {
-                            ui.colored_label(SIDEBAR_ACCENT, error);
-                        } else if entry.installed
-                            && entry.items.is_empty()
-                            && entry.stream.is_none()
-                        {
-                            ui.weak("No projects yet.");
-                        }
-                        ui.add_space(8.0);
-                        ui.separator();
                     });
+                    ui.add_space(6.0);
                 }
             });
         if let Some(selected) = selected {
-            self.folder = None;
-            self.catalog.remove(&selected.host);
             self.select(Some(selected));
         }
     }
+
+    fn folder_dialog(&mut self, ui: &Ui, safe: Rect, hosts: &[(String, String)]) {
+        let Some(folder) = &mut self.folder else {
+            return;
+        };
+        let selected_host = hosts.iter().find(|(id, _)| *id == folder.host);
+        if selected_host.is_none() && folder.request.take().is_some() {
+            folder.error =
+                Some("The server disconnected. Choose another server or reconnect.".into());
+        }
+        if let Some(request) = &mut folder.request {
+            match request.read() {
+                Ok(None) => {}
+                Ok(Some(event)) => {
+                    folder.request = None;
+                    if let Some((host, label)) = selected_host
+                        && let Ok(project) = serde_json::from_value(event["project"].clone())
+                    {
+                        let selection = Selection {
+                            host: host.clone(),
+                            label: label.clone(),
+                            project,
+                        };
+                        self.folder = None;
+                        self.catalog.remove(host);
+                        self.select(Some(selection));
+                        return;
+                    }
+                    folder.error = Some(
+                        event["error"]
+                            .as_str()
+                            .unwrap_or("The server didn’t return a project folder.")
+                            .into(),
+                    );
+                }
+                Err(()) => {
+                    folder.request = None;
+                    folder.error = Some("Couldn’t open this folder over SSH.".into());
+                }
+            }
+        }
+
+        let width = (safe.width() - 56.0).clamp(140.0, 340.0);
+        let id = egui::Id::unique("open-project-folder-modal");
+        let ctx = ui.ctx();
+        let modal = egui::Modal::new(id)
+            .area(egui::Modal::default_area(id).anchor(
+                egui::Align2::CENTER_CENTER,
+                safe.center() - ctx.content_rect().center(),
+            ))
+            .frame(square_popup_frame(ui).inner_margin(13))
+            .show(ctx, |ui| {
+                ui.set_width(width);
+                let mut close = false;
+                let (heading, _) = ui.allocate_exact_size(vec2(width, 28.0), egui::Sense::hover());
+                paint_header_label(
+                    ui,
+                    heading.with_max_x(heading.right() - 32.0),
+                    "Open project folder",
+                    16.0,
+                    ui.visuals().strong_text_color(),
+                );
+                let corner =
+                    Rect::from_min_max(pos2(heading.right() - 30.0, heading.top()), heading.max);
+                close |= ui
+                    .put(corner, Button::new("×").frame(false))
+                    .on_hover_text("Close")
+                    .clicked();
+                ui.separator();
+                ui.weak("Server");
+                let label = selected_host.map_or("Choose a server", |(_, label)| label.as_str());
+                let pending = folder.request.is_some();
+                let button = ui
+                    .add_enabled_ui(!pending && !hosts.is_empty(), |ui| {
+                        ui.add_sized(
+                            [width, 34.0],
+                            Button::new(label)
+                                .right_text("⌄")
+                                .corner_radius(0)
+                                .fill(Color32::from_rgb(25, 25, 28))
+                                .stroke(Stroke::new(1.0, Color32::from_gray(69)))
+                                .truncate(),
+                        )
+                    })
+                    .inner;
+                egui::Popup::menu(&button)
+                    .width(width)
+                    .frame(square_popup_frame(ui))
+                    .show(|ui| {
+                        ui.set_min_width((width - 16.0).max(1.0));
+                        egui::ScrollArea::vertical()
+                            .max_height(132.0)
+                            .show(ui, |ui| {
+                                let row_width = ui.available_width();
+                                for (host, name) in hosts {
+                                    if menu_choice(ui, name, row_width, folder.host == *host, None)
+                                    {
+                                        folder.host.clone_from(host);
+                                        folder.error = None;
+                                        ui.close();
+                                    }
+                                }
+                            });
+                    });
+                ui.weak("Folder path");
+                let path_label = Frame::NONE
+                    .fill(Color32::from_rgb(25, 25, 28))
+                    .stroke(Stroke::new(1.0, Color32::from_gray(69)))
+                    .inner_margin(7)
+                    .show(ui, |ui| {
+                        ui.add_enabled(
+                            !pending,
+                            egui::TextEdit::singleline(&mut folder.path)
+                                .frame(Frame::NONE)
+                                .hint_text("/path/to/project")
+                                .desired_width((width - 16.0).max(1.0)),
+                        )
+                    })
+                    .inner;
+                if path_label.changed() {
+                    folder.error = None;
+                }
+                let installed = self
+                    .catalog
+                    .get(&folder.host)
+                    .is_some_and(|entry| entry.installed);
+                if let Some(error) = &folder.error {
+                    ui.colored_label(SIDEBAR_ACCENT, error);
+                } else if selected_host.is_some() && !installed {
+                    ui.weak("Install Orb Codex on this server to open a folder.");
+                }
+                ui.separator();
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    let action = Button::new(
+                        RichText::new(if pending { "Opening…" } else { "Open chat" })
+                            .color(Color32::from_rgb(37, 26, 21)),
+                    )
+                    .corner_radius(0)
+                    .fill(SIDEBAR_ACCENT)
+                    .min_size(vec2(80.0, 31.0));
+                    let can_open = !pending
+                        && installed
+                        && selected_host.is_some()
+                        && folder.path.trim().starts_with('/');
+                    let clicked = ui.add_enabled(can_open, action).clicked();
+                    close |= ui
+                        .add(
+                            Button::new("Cancel")
+                                .corner_radius(0)
+                                .min_size(vec2(62.0, 31.0)),
+                        )
+                        .clicked();
+                    let enter = path_label.lost_focus()
+                        && ui.input(|input| input.key_pressed(egui::Key::Enter));
+                    if can_open && (clicked || enter) {
+                        folder.request = Stream::open(
+                            &folder.host,
+                            json!({"mode":"register","root":folder.path.trim()}),
+                        );
+                        folder.error = folder
+                            .request
+                            .is_none()
+                            .then(|| "Couldn’t reach this server over SSH.".into());
+                    }
+                });
+                close
+            });
+        let back =
+            ctx.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::BrowserBack));
+        if back && modal.any_popup_open {
+            egui::Popup::close_all(ctx);
+        }
+        if modal.inner || modal.should_close() || (back && !modal.any_popup_open) {
+            self.folder = None;
+        }
+    }
+}
+
+fn project_folder_row(ui: &mut Ui, project: &Project) -> bool {
+    let (row, response) =
+        ui.allocate_exact_size(vec2(ui.available_width(), 34.0), egui::Sense::click());
+    response.widget_info(|| {
+        egui::WidgetInfo::labeled(egui::Role::Button, response.enabled(), &project.name)
+    });
+    let fill = Color32::from_gray(if response.hovered() || response.has_focus() {
+        39
+    } else {
+        23
+    });
+    ui.painter().rect(
+        row,
+        0,
+        fill,
+        Stroke::new(1.0, Color32::from_gray(47)),
+        egui::StrokeKind::Inside,
+    );
+    paint_project_folder(ui, row.left_center() + vec2(35.0, 0.0), SIDEBAR_ACCENT);
+    paint_header_label(
+        ui,
+        Rect::from_min_max(row.min + vec2(51.0, 0.0), row.max - vec2(29.0, 0.0)),
+        &project.name,
+        13.0,
+        Color32::from_gray(224),
+    );
+    paint_project_chevron(
+        ui,
+        row.right_center() - vec2(15.0, 0.0),
+        false,
+        Color32::from_gray(161),
+    );
+    response.on_hover_text(&project.root).clicked()
+}
+
+fn paint_project_chevron(ui: &Ui, center: egui::Pos2, down: bool, color: Color32) {
+    if down {
+        paint_chevron(ui, center, color);
+    } else {
+        ui.painter().add(egui::Shape::line(
+            vec![
+                center + vec2(-2.0, -4.0),
+                center + vec2(2.0, 0.0),
+                center + vec2(-2.0, 4.0),
+            ],
+            Stroke::new(1.35, color),
+        ));
+    }
+}
+
+fn paint_project_folder(ui: &Ui, center: egui::Pos2, color: Color32) {
+    ui.painter().add(egui::Shape::closed_line(
+        [
+            (-7.0, 5.0),
+            (-7.0, -5.0),
+            (-2.0, -5.0),
+            (0.5, -2.6),
+            (7.0, -2.6),
+            (7.0, 5.0),
+        ]
+        .map(|(x, y)| center + vec2(x, y))
+        .to_vec(),
+        Stroke::new(1.3, color),
+    ));
+}
+
+fn paint_project_server(ui: &Ui, center: egui::Pos2, color: Color32) {
+    for y in [-3.5, 3.5] {
+        let tray = Rect::from_center_size(center + vec2(0.0, y), vec2(14.0, 5.0));
+        ui.painter()
+            .rect_stroke(tray, 0, Stroke::new(1.1, color), egui::StrokeKind::Inside);
+        ui.painter()
+            .circle_filled(tray.right_center() - vec2(2.8, 0.0), 0.8, color);
+    }
+}
+
+fn paint_project_refresh(ui: &Ui, center: egui::Pos2, color: Color32) {
+    let stroke = Stroke::new(1.3, color);
+    for offset in [0.0, std::f32::consts::PI] {
+        let points: Vec<_> = (0..=10)
+            .map(|step| {
+                let angle = offset + (step as f32 / 10.0) * 2.6;
+                center + vec2(angle.cos(), angle.sin()) * 5.5
+            })
+            .collect();
+        ui.painter().add(egui::Shape::line(points, stroke));
+    }
+    let top = center + vec2(5.5, 0.0);
+    let bottom = center - vec2(5.5, 0.0);
+    ui.painter()
+        .line_segment([top - vec2(2.9, 2.5), top], stroke);
+    ui.painter()
+        .line_segment([top, top + vec2(2.0, -3.4)], stroke);
+    ui.painter()
+        .line_segment([bottom + vec2(2.9, 2.5), bottom], stroke);
+    ui.painter()
+        .line_segment([bottom, bottom - vec2(2.0, -3.4)], stroke);
 }
 
 fn header_navigation(ui: &mut Ui, rect: Rect, icon: NavigationIcon, label: &str) -> bool {
@@ -1463,13 +1932,17 @@ fn chat_view(
         30.0 + gap
     };
     let actions_height = if show_turn_actions { 28.0 + gap } else { 0.0 };
+    let usage_height = if chat.joined { 24.0 + gap } else { 0.0 };
     let suggestion_height = if show_suggestion { 24.0 + gap } else { 0.0 };
     let composer_height =
         editor_height + toolbar_height + 16.0 + 2.0 * gap + attachments_height + suggestion_height;
     let composer_top = (bottom - composer_height).max(bar.top());
     let history = Rect::from_min_max(
         pos2(bar.left(), bar.top() + 4.0),
-        pos2(bar.right(), composer_top - actions_height - 4.0),
+        pos2(
+            bar.right(),
+            composer_top - actions_height - usage_height - 4.0,
+        ),
     );
     let mut preview = None;
     if history.height() > 8.0 {
@@ -1591,10 +2064,11 @@ fn chat_view(
         }
     }
     let ready = chat.can_submit(draft);
+    let actions_bottom = composer_top - usage_height;
     if show_turn_actions {
         let actions = Rect::from_min_max(
-            pos2(bar.left() + 7.0, composer_top - actions_height),
-            pos2(bar.right(), composer_top - gap),
+            pos2(bar.left() + 7.0, actions_bottom - actions_height),
+            pos2(bar.right(), actions_bottom - gap),
         );
         ui.scope_builder(UiBuilder::new().max_rect(actions), |ui| {
             ui.horizontal_centered(|ui| {
@@ -1613,6 +2087,24 @@ fn chat_view(
                 }
             });
         });
+    }
+    if chat.joined {
+        let usage = Rect::from_min_max(
+            pos2(bar.left() + 7.0, actions_bottom),
+            pos2(bar.right() - 7.0, composer_top - gap),
+        );
+        ui.scope_builder(
+            UiBuilder::new()
+                .max_rect(usage)
+                .layout(Layout::left_to_right(Align::Center)),
+            |ui| {
+                ui.label(RichText::new("Codex usage").small().weak());
+                let summary = nonempty(&chat.usage_summary).unwrap_or("Checking…");
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    ui.add(egui::Label::new(RichText::new(summary).small()).truncate());
+                });
+            },
+        );
     }
     let composer = Rect::from_min_max(pos2(bar.left(), composer_top), pos2(bar.right(), bottom));
     ui.scope_builder(
@@ -2444,9 +2936,12 @@ fn message_row(ui: &mut Ui, row: &mut Message, markdown: &mut egui_commonmark::C
                     let source = row
                         .formatted
                         .get_or_insert_with(|| prepare_markdown(&row.text).into_owned());
-                    ui.vertical(|ui| responsive_markdown(ui, markdown, source));
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        copy_button(ui, "Copy message", &row.text);
+                    ui.vertical(|ui| {
+                        responsive_markdown(ui, markdown, source);
+                        if !row.text.trim().is_empty() {
+                            ui.add_space(3.0);
+                            ui.horizontal(|ui| copy_button(ui, "Copy message", &row.text, true));
+                        }
                     });
                     return;
                 }
@@ -2685,7 +3180,7 @@ fn render_code_block(ui: &mut Ui, language: &str, code: &str) {
                     language
                 });
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    copy_button(ui, "Copy code", code);
+                    copy_button(ui, "Copy code", code, false);
                 });
             });
             let theme = CodeTheme::from_style(ui.style());
@@ -2694,16 +3189,22 @@ fn render_code_block(ui: &mut Ui, language: &str, code: &str) {
         });
 }
 
-fn copy_button(ui: &mut Ui, label: &str, text: &str) {
+fn copy_button(ui: &mut Ui, label: &str, text: &str, show_label: bool) {
     let id = ui.next_auto_id().with("copied");
     let now = ui.input(|input| input.time);
     let copied = ui
         .data(|data| data.get_temp::<f64>(id))
         .is_some_and(|until| now < until);
+    let caption = match (show_label, copied) {
+        (true, false) => "🗐  Copy",
+        (true, true) => "✔  Copied",
+        (false, false) => "🗐",
+        (false, true) => "✔",
+    };
     let response = ui
         .add_sized(
-            [30.0, 30.0],
-            Button::new(if copied { "✔" } else { "🗐" }).frame(false),
+            [if show_label { 68.0 } else { 30.0 }, 30.0],
+            Button::new(RichText::new(caption).weak()).frame(false),
         )
         .on_hover_text(if copied { "Copied" } else { label });
     response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, label));
