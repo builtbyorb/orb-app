@@ -104,6 +104,8 @@ public final class OrbActivity extends NativeActivity {
     private static final String BACKGROUND_PREFS = "orb-background";
     private static final String BACKGROUND_ENABLED = "enabled";
     private static final int NOTIFICATIONS_PERMISSION = 3;
+    private static final String NOTIFICATION_REQUESTED = "notification-requested";
+    private static final String COMPLETION_OPT_IN = "completion-opt-in";
     private static volatile boolean activityVisible;
     private static native void appInBackground(boolean background);
     private static native void enableTurnWatch(boolean enabled);
@@ -121,16 +123,63 @@ public final class OrbActivity extends NativeActivity {
             Intent service = new Intent(this, BackgroundConnection.class);
             if (enabled) {
                 startBackgroundConnection();
-                if (Build.VERSION.SDK_INT >= 33 && checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS)
-                        != PackageManager.PERMISSION_GRANTED) {
-                    requestPermissions(new String[]{Manifest.permission.POST_NOTIFICATIONS},
-                            NOTIFICATIONS_PERMISSION);
-                }
             } else {
                 stopService(service);
             }
             composerChanged();
         });
+    }
+
+    public boolean completionAlertsAllowed() {
+        NotificationManager manager = getSystemService(NotificationManager.class);
+        NotificationChannel channel = manager.getNotificationChannel(BackgroundConnection.TURN_CHANNEL);
+        return getSharedPreferences(BACKGROUND_PREFS, MODE_PRIVATE).getBoolean(COMPLETION_OPT_IN, false)
+                && manager.areNotificationsEnabled()
+                && (channel == null || channel.getImportance() != NotificationManager.IMPORTANCE_NONE);
+    }
+
+    private static void createCompletionChannel(NotificationManager manager) {
+        manager.createNotificationChannel(new NotificationChannel(BackgroundConnection.TURN_CHANNEL,
+                "Codex completions", NotificationManager.IMPORTANCE_DEFAULT));
+    }
+
+    public void manageCompletionAlerts() {
+        runOnUiThread(() -> {
+            android.content.SharedPreferences prefs = getSharedPreferences(BACKGROUND_PREFS, MODE_PRIVATE);
+            if (Build.VERSION.SDK_INT >= 33
+                    && checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
+                    && (!prefs.getBoolean(NOTIFICATION_REQUESTED, false)
+                        || shouldShowRequestPermissionRationale(Manifest.permission.POST_NOTIFICATIONS))) {
+                prefs.edit().putBoolean(NOTIFICATION_REQUESTED, true).apply();
+                requestPermissions(new String[]{Manifest.permission.POST_NOTIFICATIONS}, NOTIFICATIONS_PERMISSION);
+                return;
+            }
+            boolean optedIn = prefs.getBoolean(COMPLETION_OPT_IN, false);
+            prefs.edit().putBoolean(COMPLETION_OPT_IN, true).apply();
+            NotificationManager manager = getSystemService(NotificationManager.class);
+            createCompletionChannel(manager);
+            if (!optedIn && completionAlertsAllowed()) {
+                composerChanged();
+                return;
+            }
+            Intent settings = manager.areNotificationsEnabled()
+                    ? new Intent(Settings.ACTION_CHANNEL_NOTIFICATION_SETTINGS)
+                        .putExtra(Settings.EXTRA_CHANNEL_ID, BackgroundConnection.TURN_CHANNEL)
+                    : new Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS);
+            startActivity(settings.putExtra(Settings.EXTRA_APP_PACKAGE, getPackageName()));
+        });
+    }
+
+    @Override
+    public void onRequestPermissionsResult(int code, String[] permissions, int[] results) {
+        super.onRequestPermissionsResult(code, permissions, results);
+        if (code == NOTIFICATIONS_PERMISSION) {
+            if (results.length > 0 && results[0] == PackageManager.PERMISSION_GRANTED) {
+                getSharedPreferences(BACKGROUND_PREFS, MODE_PRIVATE).edit()
+                        .putBoolean(COMPLETION_OPT_IN, true).apply();
+            }
+            composerChanged();
+        }
     }
 
     private void startBackgroundConnection() {
@@ -175,9 +224,7 @@ public final class OrbActivity extends NativeActivity {
                     "Background connection", NotificationManager.IMPORTANCE_LOW);
             connection.setSound(null, null);
             manager.createNotificationChannel(connection);
-            NotificationChannel turns = new NotificationChannel(TURN_CHANNEL,
-                    "Codex completions", NotificationManager.IMPORTANCE_DEFAULT);
-            manager.createNotificationChannel(turns);
+            createCompletionChannel(manager);
         }
 
         private PendingIntent openOrb() {
@@ -216,7 +263,9 @@ public final class OrbActivity extends NativeActivity {
 
         private void checkTurns() {
             int count = checkFinishedTurns();
-            if (!active || count == 0 || activityVisible) return;
+            if (!active || count == 0 || activityVisible
+                    || !getSharedPreferences(BACKGROUND_PREFS, MODE_PRIVATE)
+                        .getBoolean(COMPLETION_OPT_IN, false)) return;
             if (Build.VERSION.SDK_INT >= 33 && checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS)
                     != PackageManager.PERMISSION_GRANTED) return;
             Notification notification = new Notification.Builder(this, TURN_CHANNEL)
@@ -247,6 +296,15 @@ public final class OrbActivity extends NativeActivity {
     @Override
     protected void onCreate(Bundle savedState) {
         super.onCreate(savedState);
+        android.content.SharedPreferences background = getSharedPreferences(BACKGROUND_PREFS, MODE_PRIVATE);
+        if (!background.contains(COMPLETION_OPT_IN)) {
+            // Keep already granted consent from the release where enabling the
+            // service also requested Android's notification permission.
+            boolean alreadyAllowed = Build.VERSION.SDK_INT >= 33
+                    && background.contains(BACKGROUND_ENABLED)
+                    && checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) == PackageManager.PERMISSION_GRANTED;
+            background.edit().putBoolean(COMPLETION_OPT_IN, alreadyAllowed).apply();
+        }
         if (savedState != null) attachmentProject = savedState.getString("attachmentProject");
         System.loadLibrary("orb_app");
         Rect visibleFrame = new Rect();
@@ -942,6 +1000,7 @@ public final class OrbActivity extends NativeActivity {
     protected void onResume() {
         super.onResume();
         resumed = true;
+        composerChanged();
         showConfirmation();
     }
 

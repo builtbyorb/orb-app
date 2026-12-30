@@ -607,17 +607,105 @@ impl Orb {
         let raw = self.activity.activity_as_ptr() as jni::sys::jobject;
         let _ = vm.attach_current_thread(|env| {
             let activity = unsafe { env.as_cast_raw::<JObject>(&raw)? };
-            let mut enabled = env.call_method(
-                &activity, jni_str!("backgroundConnectionEnabled"), jni_sig!("()Z"), &[],
-            )?.z()?;
-            Frame::NONE.stroke(Stroke::new(1.0, Color32::from_gray(49)))
-                .fill(Color32::from_rgb(22, 22, 27)).inner_margin(14).show(ui, |ui| {
+            let mut enabled = env
+                .call_method(
+                    &activity,
+                    jni_str!("backgroundConnectionEnabled"),
+                    jni_sig!("()Z"),
+                    &[],
+                )?
+                .z()?;
+            let alerts_allowed = env
+                .call_method(
+                    &activity,
+                    jni_str!("completionAlertsAllowed"),
+                    jni_sig!("()Z"),
+                    &[],
+                )?
+                .z()?;
+            Frame::NONE
+                .stroke(Stroke::new(1.0, Color32::from_gray(55)))
+                .fill(Color32::from_rgb(22, 22, 27))
+                .inner_margin(12)
+                .show(ui, |ui| {
                     ui.set_width(ui.available_width());
-                    if ui.checkbox(&mut enabled, "Keep connection in background").changed() {
-                        let _ = env.call_method(&activity, jni_str!("setBackgroundConnection"),
-                            jni_sig!("(Z)V"), &[enabled.into()]);
-                    }
-                    ui.weak("Keeps Orb connected and plays a notification when a Codex turn you sent finishes.");
+                    let gap = ui.spacing().item_spacing.x;
+                    let control_width = 74.0;
+                    let label_width =
+                        (ui.available_width() - control_width - 20.0 - 2.0 * gap).max(1.0);
+                    ui.horizontal(|ui| {
+                        background_setting_icon(ui, false);
+                        background_setting_label(
+                            ui,
+                            label_width,
+                            "Background connection",
+                            "Keep Orb connected when you leave.",
+                        );
+                        ui.spacing_mut().item_spacing.x = 0.0;
+                        let previous = enabled;
+                        for (option, label) in [(false, "Off"), (true, "On")] {
+                            let selected = enabled == option;
+                            let mut button =
+                                Button::new(egui::RichText::new(label).color(if selected {
+                                    SIDEBAR_ACCENT
+                                } else {
+                                    SIDEBAR_TEXT
+                                }))
+                                .corner_radius(0);
+                            if selected {
+                                button = button
+                                    .fill(Color32::from_rgb(68, 48, 37))
+                                    .stroke(Stroke::new(1.0, Color32::from_rgb(120, 86, 64)));
+                            }
+                            let response = ui.add_sized([control_width * 0.5, 44.0], button);
+                            response.widget_info(|| {
+                                egui::WidgetInfo::selected(
+                                    egui::Role::Button,
+                                    response.enabled(),
+                                    selected,
+                                    label,
+                                )
+                            });
+                            if response.clicked() {
+                                enabled = option;
+                            }
+                        }
+                        if enabled != previous {
+                            let _ = env.call_method(
+                                &activity,
+                                jni_str!("setBackgroundConnection"),
+                                jni_sig!("(Z)V"),
+                                &[enabled.into()],
+                            );
+                        }
+                    });
+                    ui.separator();
+                    ui.horizontal(|ui| {
+                        background_setting_icon(ui, true);
+                        background_setting_label(
+                            ui,
+                            label_width,
+                            "Completion alerts",
+                            "Sound when a Codex turn finishes in the background.",
+                        );
+                        let label = if alerts_allowed { "Manage" } else { "Allow" };
+                        let button = Button::new(egui::RichText::new(label).color(SIDEBAR_ACCENT))
+                            .corner_radius(0)
+                            .fill(Color32::from_rgb(26, 25, 28))
+                            .stroke(Stroke::new(1.0, Color32::from_rgb(120, 86, 64)));
+                        if ui
+                            .add_sized([control_width, 44.0], button)
+                            .on_hover_text("Android notification settings")
+                            .clicked()
+                        {
+                            let _ = env.call_method(
+                                &activity,
+                                jni_str!("manageCompletionAlerts"),
+                                jni_sig!("()V"),
+                                &[],
+                            );
+                        }
+                    });
                 });
             Ok::<_, jni::errors::Error>(())
         });
@@ -807,6 +895,61 @@ impl Orb {
                 self.page = Page::Settings;
             }
         }
+    }
+}
+
+fn background_setting_label(ui: &mut Ui, width: f32, title: &str, detail: &str) {
+    ui.vertical(|ui| {
+        ui.set_width(width);
+        ui.spacing_mut().item_spacing.y = 3.0;
+        ui.add(egui::Label::new(egui::RichText::new(title).size(13.0).strong()).wrap());
+        ui.add(
+            egui::Label::new(egui::RichText::new(detail).size(11.5).color(SIDEBAR_MUTED)).wrap(),
+        );
+    });
+}
+
+fn background_setting_icon(ui: &mut Ui, bell: bool) {
+    let (rect, _) = ui.allocate_exact_size(vec2(20.0, 20.0), Sense::hover());
+    let center = rect.center();
+    let stroke = Stroke::new(1.5, SIDEBAR_MUTED);
+    if bell {
+        ui.painter().add(egui::Shape::closed_line(
+            [
+                (-7.0, 5.0),
+                (-5.0, 2.0),
+                (-5.0, -2.0),
+                (-3.0, -6.0),
+                (0.0, -7.0),
+                (3.0, -6.0),
+                (5.0, -2.0),
+                (5.0, 2.0),
+                (7.0, 5.0),
+            ]
+            .map(|(x, y)| center + vec2(x, y))
+            .to_vec(),
+            stroke,
+        ));
+        ui.painter()
+            .line_segment([center + vec2(-1.5, 7.0), center + vec2(1.5, 7.0)], stroke);
+    } else {
+        for direction in [-1.0, 1.0] {
+            ui.painter().add(egui::Shape::line(
+                [
+                    (1.0, -2.0),
+                    (4.0, -6.0),
+                    (7.0, -6.0),
+                    (8.0, -4.0),
+                    (7.0, -2.0),
+                    (3.0, 2.0),
+                ]
+                .map(|(x, y)| center + vec2(x * direction, y * direction))
+                .to_vec(),
+                stroke,
+            ));
+        }
+        ui.painter()
+            .line_segment([center + vec2(-2.5, 2.5), center + vec2(2.5, -2.5)], stroke);
     }
 }
 
