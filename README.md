@@ -4,6 +4,8 @@ An Android app built with Rust and egui. Home shows a tower for each connected s
 
 [Download the Android APK](https://github.com/builtbyorb/orb-app/releases/latest)
 
+Find installation instructions for Orb and Orb Desktop in [orb-lib](https://github.com/builtbyorb/orb-lib#readme).
+
 ## Build
 
 Install Go 1.27.4 or newer for the embedded Tailscale library. Install the Rust `aarch64-linux-android` target, JDK, Android SDK 35, Build Tools 35.0.0, and NDK 28.2.13676358. The build script runs on Linux and uses `zip`.
