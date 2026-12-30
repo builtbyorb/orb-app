@@ -75,6 +75,30 @@ pub(super) enum SavedScreen {
     Session(Peer),
 }
 
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum ServerFilter {
+    #[default]
+    All,
+    Connected,
+    Online,
+    Offline,
+}
+
+impl ServerFilter {
+    fn includes(self, peer: &Peer, connected: bool) -> bool {
+        match self {
+            Self::All => true,
+            Self::Connected => connected,
+            Self::Online => !connected && peer.online,
+            Self::Offline => !connected && !peer.online,
+        }
+    }
+}
+
+pub(super) fn server_search_id() -> egui::Id {
+    egui::Id::unique("server-list-search")
+}
+
 enum Action {
     Configure(Peer),
     Connect(Peer),
@@ -126,6 +150,8 @@ pub(super) struct Servers {
     resume_legacy: bool,
     retry_after: BTreeMap<String, Option<Instant>>,
     feedback: Option<String>,
+    query: String,
+    filter: ServerFilter,
 }
 
 impl Servers {
@@ -158,6 +184,8 @@ impl Servers {
             resume_legacy,
             retry_after: BTreeMap::new(),
             feedback,
+            query: String::new(),
+            filter: ServerFilter::All,
         }
     }
 
@@ -508,68 +536,96 @@ impl Servers {
         let mut action = None;
         match &mut self.screen {
             Screen::List => {
+                let changed = server_filters(ui, &mut self.query, &mut self.filter);
                 let snapshot = tailnet_connected.then(peer_snapshot).flatten();
                 let ready = snapshot.is_some();
                 let peers = snapshot.unwrap_or_default();
-                let mut connected = self
+                let connected = self
                     .sessions
                     .values()
-                    .filter(|session| session.status.state == "connected")
-                    .peekable();
-                if (!tailnet_connected
-                    || !ready
-                    || (peers.is_empty()
-                        && self.remembered.is_empty()
-                        && connected.peek().is_none()))
-                    && server_notice(ui, tailnet, ready)
-                {
+                    .filter(|session| session.status.state == "connected");
+                let query = self.query.trim().to_lowercase();
+                let matches = |peer: &Peer, connected| {
+                    self.filter.includes(peer, connected) && name_or_ip_matches(peer, &query)
+                };
+                let no_servers = peers.is_empty()
+                    && self.remembered.is_empty()
+                    && connected.clone().next().is_none();
+                let notice = !tailnet_connected || !ready || no_servers;
+                let mut rows = egui::ScrollArea::vertical()
+                    .id_salt("server-list-cards")
+                    .max_height(ui.available_height().max(0.0))
+                    .min_scrolled_height(0.0)
+                    .auto_shrink([false, false]);
+                if changed {
+                    rows = rows.vertical_scroll_offset(0.0);
+                }
+                let open_settings = rows
+                    .show(ui, |ui| {
+                        if notice && server_notice(ui, tailnet, ready) {
+                            return true;
+                        }
+                        let mut has_connected = false;
+                        for session in connected.filter(|session| matches(&session.peer, true)) {
+                            action =
+                                peer_card(ui, &session.peer, true, None, true).or(action.take());
+                            ui.add_space(8.0);
+                            has_connected = true;
+                        }
+                        let mut has_available = false;
+                        let mut show_available = |ui: &mut Ui, peer: &Peer, reconnect, enabled| {
+                            if has_connected && !has_available {
+                                ui.separator();
+                                ui.add_space(6.0);
+                            }
+                            action =
+                                peer_card(ui, peer, false, reconnect, enabled).or(action.take());
+                            ui.add_space(8.0);
+                            has_available = true;
+                        };
+                        for (id, saved) in &self.remembered {
+                            if self
+                                .sessions
+                                .get(id)
+                                .is_some_and(|session| session.status.state == "connected")
+                            {
+                                continue;
+                            }
+                            let visible = peers.iter().find(|peer| &peer.id == id);
+                            let mut peer = visible.unwrap_or(saved).clone();
+                            peer.online = visible.is_some_and(|peer| peer.online);
+                            if !matches(&peer, false) {
+                                continue;
+                            }
+                            let label = if self.retry_after.get(id).is_some_and(Option::is_none) {
+                                "Reconnect paused"
+                            } else if self.sessions.contains_key(id) {
+                                "Reconnecting"
+                            } else {
+                                "Waiting to reconnect"
+                            };
+                            show_available(ui, &peer, Some(label), true);
+                        }
+                        for peer in peers.iter().filter(|peer| {
+                            !self.remembered.contains_key(&peer.id)
+                                && self
+                                    .sessions
+                                    .get(&peer.id)
+                                    .is_none_or(|session| session.status.state != "connected")
+                                && matches(peer, false)
+                        }) {
+                            show_available(ui, peer, None, !self.sessions.contains_key(&peer.id));
+                        }
+                        if !has_connected && !has_available && !no_servers {
+                            ui.colored_label(MUTED, "No servers match your search or filter.");
+                        }
+                        false
+                    })
+                    .inner;
+                if open_settings {
                     return true;
                 }
                 ui.ctx().request_repaint_after(Duration::from_secs(2));
-                let mut other = peers
-                    .iter()
-                    .filter(|peer| {
-                        !self.remembered.contains_key(&peer.id)
-                            && self
-                                .sessions
-                                .get(&peer.id)
-                                .is_none_or(|session| session.status.state != "connected")
-                    })
-                    .peekable();
-                let has_connected = connected.peek().is_some() || !self.remembered.is_empty();
-                for session in connected {
-                    action = peer_card(ui, &session.peer, true, None, true).or(action);
-                    ui.add_space(8.0);
-                }
-                for (id, saved) in &self.remembered {
-                    if self
-                        .sessions
-                        .get(id)
-                        .is_some_and(|session| session.status.state == "connected")
-                    {
-                        continue;
-                    }
-                    let peer = peers.iter().find(|peer| &peer.id == id).unwrap_or(saved);
-                    let label = if self.retry_after.get(id).is_some_and(Option::is_none) {
-                        "Reconnect paused"
-                    } else if self.sessions.contains_key(id) {
-                        "Reconnecting"
-                    } else {
-                        "Waiting to reconnect"
-                    };
-                    action = peer_card(ui, peer, false, Some(label), true).or(action);
-                    ui.add_space(8.0);
-                }
-                if has_connected && other.peek().is_some() {
-                    ui.separator();
-                    ui.add_space(6.0);
-                }
-                for peer in other {
-                    action =
-                        peer_card(ui, peer, false, None, !self.sessions.contains_key(&peer.id))
-                            .or(action);
-                    ui.add_space(8.0);
-                }
             }
             Screen::Configure(form) => {
                 refresh_peer(ui, &mut form.peer);
@@ -631,7 +687,7 @@ impl Servers {
                 device_header(ui, peer, connected.is_some());
                 if let Some(session) = connected {
                     ui.add_space(8.0);
-                    if action_button(ui, 112.0, "Disconnect", false, true) {
+                    if action_button(ui, ui.available_width(), "Disconnect", false, true) {
                         action = Some(Action::Disconnect(peer.id.clone()));
                     }
                     ui.add_space(8.0);
@@ -709,7 +765,7 @@ impl Servers {
                         ui.add(egui::Spinner::new().size(16.0).color(ACCENT));
                         ui.colored_label(MUTED, &session.status.message);
                     });
-                    if ui.button("Cancel").clicked() {
+                    if ui.add(Button::new("Cancel").corner_radius(0)).clicked() {
                         self.feedback = Some("SSH connection canceled.".into());
                         self.disconnect(&id);
                     }
@@ -724,8 +780,9 @@ impl Servers {
     }
 
     fn verify(&mut self, ui: &Ui, id: &str, fingerprint: String) {
-        let modal =
-            egui::Modal::new(egui::Id::unique("verify-ssh-fingerprint")).show(ui.ctx(), |ui| {
+        let modal = egui::Modal::new(egui::Id::unique("verify-ssh-fingerprint"))
+            .frame(Frame::popup(ui.style()).corner_radius(0))
+            .show(ui.ctx(), |ui| {
                 ui.set_max_width(280.0);
                 ui.strong("Verify SSH host");
                 ui.label(
@@ -738,8 +795,9 @@ impl Servers {
                 );
                 ui.horizontal_wrapped(|ui| {
                     (
-                        ui.button("Cancel").clicked(),
-                        ui.button("Trust and continue").clicked(),
+                        ui.add(Button::new("Cancel").corner_radius(0)).clicked(),
+                        ui.add(Button::new("Trust and continue").corner_radius(0))
+                            .clicked(),
                     )
                 })
                 .inner
@@ -786,6 +844,108 @@ fn known_peers() -> Vec<Peer> {
 
 fn peer_snapshot() -> Option<Vec<Peer>> {
     native_json::<Option<Vec<Peer>>>(|buf, size| unsafe { OrbPeers(buf, size) }).flatten()
+}
+
+fn name_or_ip_matches(peer: &Peer, query: &str) -> bool {
+    query.is_empty()
+        || peer.name.to_lowercase().contains(query)
+        || peer.ip.to_lowercase().contains(query)
+}
+
+fn server_filters(ui: &mut Ui, query: &mut String, filter: &mut ServerFilter) -> bool {
+    let width = ui.available_width();
+    let border = Stroke::new(1.0, Color32::from_gray(55));
+    let changed = Frame::NONE
+        .fill(Color32::from_rgb(25, 25, 28))
+        .stroke(border)
+        .inner_margin(Margin::symmetric(8, 4))
+        .show(ui, |ui| {
+            ui.set_width((width - 18.0).max(1.0));
+            ui.horizontal(|ui| {
+                let (icon, _) = ui.allocate_exact_size(vec2(17.0, 28.0), Sense::hover());
+                let center = icon.center() - vec2(1.0, 1.0);
+                let stroke = Stroke::new(1.4, ACCENT);
+                ui.painter().circle_stroke(center, 5.0, stroke);
+                ui.painter()
+                    .line_segment([center + vec2(3.5, 3.5), center + vec2(7.5, 7.5)], stroke);
+                let clear = !query.is_empty();
+                let input_width = ui.available_width()
+                    - if clear {
+                        24.0 + ui.spacing().item_spacing.x
+                    } else {
+                        0.0
+                    };
+                let field = ui.add(
+                    TextEdit::singleline(query)
+                        .id(server_search_id())
+                        .hint_text("Search servers…")
+                        .frame(Frame::NONE)
+                        .align(Align2::LEFT_CENTER)
+                        .desired_width(input_width.max(1.0))
+                        .min_size(vec2(0.0, 28.0)),
+                );
+                if clear
+                    && ui
+                        .add_sized([24.0, 28.0], Button::new("×").frame(false))
+                        .on_hover_text("Clear search")
+                        .clicked()
+                {
+                    query.clear();
+                    field.request_focus();
+                    return true;
+                }
+                field.changed()
+            })
+            .inner
+        })
+        .inner;
+    let (rect, _) = ui.allocate_exact_size(vec2(width, 32.0), Sense::hover());
+    let previous = *filter;
+    let segment_width = rect.width() / 4.0;
+    for (index, (segment, label)) in [
+        (ServerFilter::All, "All"),
+        (ServerFilter::Connected, "Connected"),
+        (ServerFilter::Online, "Online"),
+        (ServerFilter::Offline, "Offline"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let cell = Rect::from_min_size(
+            rect.min + vec2(index as f32 * segment_width, 0.0),
+            vec2(segment_width, rect.height()),
+        );
+        let response = ui.interact(
+            cell,
+            ui.scope_id().with(("server-filter", index)),
+            Sense::click(),
+        );
+        if response.clicked() {
+            *filter = segment;
+        }
+        let selected = *filter == segment;
+        response.widget_info(|| {
+            egui::WidgetInfo::selected(egui::Role::Button, response.enabled(), selected, label)
+        });
+        let (fill, text) = if selected {
+            (ACCENT, Color32::from_rgb(37, 26, 21))
+        } else if response.hovered() || response.has_focus() {
+            (Color32::from_gray(45), Color32::from_gray(224))
+        } else {
+            (Color32::from_gray(34), Color32::from_gray(205))
+        };
+        ui.painter()
+            .rect(cell, 0.0, fill, border, StrokeKind::Inside);
+        ui.painter().text(
+            cell.center(),
+            Align2::CENTER_CENTER,
+            label,
+            FontId::proportional(11.5),
+            text,
+        );
+    }
+    ui.add_space(5.0);
+    changed || previous != *filter
 }
 
 fn server_notice(ui: &mut Ui, state: &TailnetState, peers_ready: bool) -> bool {
@@ -855,7 +1015,7 @@ fn server_notice(ui: &mut Ui, state: &TailnetState, peers_ready: bool) -> bool {
     let open_settings = Frame::NONE
         .fill(Color32::from_rgb(22, 22, 27))
         .stroke(Stroke::new(1.0, Color32::from_gray(49)))
-        .corner_radius(10.0)
+        .corner_radius(0)
         .inner_margin(Margin::same(12))
         .show(ui, |ui| {
             ui.set_width((width - 26.0).max(1.0));
@@ -909,16 +1069,22 @@ fn save_profiles(root: &Path, profiles: &BTreeMap<String, Profile>) -> io::Resul
 fn field(ui: &mut Ui, label: &str, value: &mut String, hint: &str, secret: bool) {
     let label = ui.colored_label(MUTED, label);
     let width = ui.available_width();
-    ui.add(
-        TextEdit::singleline(value)
-            .hint_text(RichText::new(hint).color(Color32::from_gray(142)))
-            .password(secret)
-            .margin(Margin::symmetric(10, 5))
-            .desired_width(width)
-            .min_size(vec2(0.0, 42.0))
-            .align(Align2::LEFT_CENTER),
-    )
-    .labelled_by(label.id);
+    Frame::NONE
+        .fill(Color32::from_rgb(25, 25, 28))
+        .stroke(Stroke::new(1.0, Color32::from_gray(55)))
+        .show(ui, |ui| {
+            ui.add(
+                TextEdit::singleline(value)
+                    .hint_text(RichText::new(hint).color(Color32::from_gray(142)))
+                    .password(secret)
+                    .margin(Margin::symmetric(10, 5))
+                    .desired_width((width - 2.0).max(1.0))
+                    .min_size(vec2(0.0, 40.0))
+                    .align(Align2::LEFT_CENTER)
+                    .frame(Frame::NONE),
+            )
+            .labelled_by(label.id);
+        });
     ui.add_space(8.0);
 }
 
@@ -932,7 +1098,7 @@ fn peer_card(
     Frame::NONE
         .fill(Color32::from_rgb(22, 22, 27))
         .stroke(Stroke::new(1.0, Color32::from_gray(49)))
-        .corner_radius(12.0)
+        .corner_radius(0)
         .inner_margin(Margin::same(12))
         .show(ui, |ui| {
             device_header_with_status(ui, peer, connected, reconnect);
@@ -1057,7 +1223,7 @@ fn action_button(ui: &mut Ui, width: f32, label: &str, primary: bool, enabled: b
     } else {
         ui.visuals().strong_text_color()
     }))
-    .corner_radius(8.0);
+    .corner_radius(0);
     if primary {
         button = button
             .fill(Color32::from_rgb(56, 42, 38))
@@ -1282,7 +1448,7 @@ fn metric_card(ui: &mut Ui, width: f32, label: &str, content: impl FnOnce(&mut U
     Frame::NONE
         .fill(Color32::from_rgb(22, 22, 27))
         .stroke(Stroke::new(1.0, Color32::from_gray(49)))
-        .corner_radius(9.0)
+        .corner_radius(0)
         .inner_margin(Margin::same(10))
         .show(ui, |ui| {
             ui.with_layout(Layout::top_down(Align::Min), |ui| {
@@ -1325,16 +1491,11 @@ fn capacity_value(ui: &mut Ui, capacity: Option<&Capacity>) {
     }
     let (track, _) = ui.allocate_exact_size(vec2(ui.available_width(), 15.0), Sense::hover());
     let track = Rect::from_center_size(track.center(), vec2(track.width(), 5.0));
-    ui.painter().rect_filled(track, 3.0, Color32::from_gray(52));
-    if let Some(capacity) = capacity {
-        let fill = Rect::from_min_size(
-            track.min,
-            vec2(
-                track.width() * (capacity.used / capacity.total) as f32,
-                track.height(),
-            ),
-        );
-        ui.painter().rect_filled(fill, 3.0, CONNECTED);
+    ui.painter().rect_filled(track, 0.0, Color32::from_gray(52));
+    if let Some(capacity) = capacity.filter(|capacity| capacity.total > 0.0) {
+        let fraction = (capacity.used / capacity.total).clamp(0.0, 1.0) as f32;
+        let fill = Rect::from_min_size(track.min, vec2(track.width() * fraction, track.height()));
+        ui.painter().rect_filled(fill, 0.0, CONNECTED);
     }
 }
 

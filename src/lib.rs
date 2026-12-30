@@ -452,7 +452,8 @@ impl Orb {
             egui::FontId::proportional(18.0),
             ui.visuals().strong_text_color(),
         );
-        let nested = self.page == Page::Server && self.servers.is_nested();
+        let server_page = self.page == Page::Server;
+        let nested = server_page && self.servers.is_nested();
         let leading = Rect::from_center_size(
             pos2(header.left() + 34.0, header.center().y),
             vec2(44.0, 44.0),
@@ -465,7 +466,20 @@ impl Orb {
         } else {
             leading
         };
-        if sidebar_trigger(ui, menu, drawer_visible) {
+        let open_menu = if server_page {
+            !drawer_visible
+                && navigation_button_with_radius(
+                    ui,
+                    menu,
+                    NavigationIcon::Menu,
+                    "Open sidebar",
+                    false,
+                    0.0,
+                )
+        } else {
+            sidebar_trigger(ui, menu, drawer_visible)
+        };
+        if open_menu {
             self.sidebar_open = true;
             return;
         }
@@ -475,13 +489,20 @@ impl Orb {
                     || input.consume_key(Modifiers::NONE, Key::BrowserBack)
             });
         if nested {
-            if navigation_button(ui, leading, NavigationIcon::Back, "Back", false) || back_key {
+            if navigation_button_with_radius(ui, leading, NavigationIcon::Back, "Back", false, 0.0)
+                || back_key
+            {
                 self.servers.back();
                 return;
             }
         } else if back_key {
-            self.sidebar_open = true;
-            return;
+            let search = servers::server_search_id();
+            if server_page && ui.memory(|memory| memory.has_focus(search)) {
+                ui.memory_mut(|memory| memory.surrender_focus(search));
+            } else {
+                self.sidebar_open = true;
+                return;
+            }
         }
 
         let body = Rect::from_min_max(
@@ -493,6 +514,12 @@ impl Orb {
                 .max_rect(body)
                 .layout(Layout::top_down(Align::Min)),
             |ui| {
+                if server_page && !nested {
+                    if self.servers.show(ui, self.tailnet.state()) {
+                        self.page = Page::Settings;
+                    }
+                    return;
+                }
                 egui::ScrollArea::vertical()
                     .id_salt(title)
                     .auto_shrink([false, true])
@@ -919,6 +946,22 @@ fn navigation_button(
     label: &str,
     active: bool,
 ) -> bool {
+    let radius = if matches!(glyph, NavigationIcon::Down) {
+        rect.width() / 2.0
+    } else {
+        10.0
+    };
+    navigation_button_with_radius(ui, rect, glyph, label, active, radius)
+}
+
+fn navigation_button_with_radius(
+    ui: &mut Ui,
+    rect: Rect,
+    glyph: NavigationIcon,
+    label: &str,
+    active: bool,
+    radius: f32,
+) -> bool {
     let response = ui.interact(rect, ui.scope_id().with(label), Sense::click());
     response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, label));
     let highlighted =
@@ -942,11 +985,7 @@ fn navigation_button(
     };
     ui.painter().rect(
         rect,
-        if matches!(glyph, NavigationIcon::Down) {
-            rect.width() / 2.0
-        } else {
-            10.0
-        },
+        radius,
         fill,
         Stroke::new(1.0, border),
         StrokeKind::Inside,
