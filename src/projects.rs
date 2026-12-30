@@ -163,6 +163,8 @@ struct PickedAttachments {
 #[serde(default)]
 struct Saved {
     active: Option<Selection>,
+    #[cfg(target_os = "linux")]
+    open_projects: Vec<Selection>,
     drafts: BTreeMap<String, Draft>,
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pending_preferences: BTreeMap<String, preferences::Patch>,
@@ -1053,6 +1055,17 @@ impl Projects {
             .and_then(|path| fs::read(path).ok())
             .and_then(|data| serde_json::from_slice(&data).ok())
             .unwrap_or_default();
+        #[cfg(target_os = "linux")]
+        let mut saved = saved;
+        #[cfg(target_os = "linux")]
+        if let Some(active) = &saved.active
+            && !saved
+                .open_projects
+                .iter()
+                .any(|tab| tab.key() == active.key())
+        {
+            saved.open_projects.push(active.clone());
+        }
         let chat = saved
             .active
             .clone()
@@ -1207,11 +1220,85 @@ impl Projects {
     }
 
     fn select(&mut self, selected: Option<Selection>) {
+        #[cfg(target_os = "linux")]
+        if let Some(selection) = &selected {
+            let key = selection.key();
+            if let Some(tab) = self
+                .saved
+                .open_projects
+                .iter_mut()
+                .find(|tab| tab.key() == key)
+            {
+                *tab = selection.clone();
+            } else {
+                self.saved.open_projects.push(selection.clone());
+            }
+        }
         self.chat = selected
             .clone()
             .map(|selection| Chat::new(selection, self.attachment_dir.clone()));
         self.saved.active = selected;
         self.save();
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(super) fn tabs(&self) -> impl Iterator<Item = (&str, &str, bool)> {
+        let active = self.saved.active.as_ref().map(Selection::key);
+        self.saved.open_projects.iter().map(move |tab| {
+            (
+                tab.project.name.as_str(),
+                tab.label.as_str(),
+                active.as_ref().is_some_and(|key| *key == tab.key()),
+            )
+        })
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(super) fn focus_tab(&mut self, index: usize) {
+        if let Some(tab) = self.saved.open_projects.get(index)
+            && self
+                .saved
+                .active
+                .as_ref()
+                .is_none_or(|active| active.key() != tab.key())
+        {
+            self.select(Some(tab.clone()));
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(super) fn close_tab(&mut self, index: usize) {
+        if index >= self.saved.open_projects.len() {
+            return;
+        }
+        let removed = self.saved.open_projects.remove(index);
+        if self
+            .saved
+            .active
+            .as_ref()
+            .is_some_and(|active| active.key() == removed.key())
+        {
+            let next = self
+                .saved
+                .open_projects
+                .get(index)
+                .or_else(|| {
+                    index
+                        .checked_sub(1)
+                        .and_then(|i| self.saved.open_projects.get(i))
+                })
+                .cloned();
+            self.select(next);
+        } else {
+            self.save();
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(super) fn show_catalog(&mut self) {
+        if self.saved.active.is_some() {
+            self.select(None);
+        }
     }
 
     fn poll_catalogs(&mut self, hosts: &[(String, String)], live: bool) {

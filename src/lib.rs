@@ -847,36 +847,23 @@ impl Orb {
             pos2(drawer.left() + 14.0, safe.top() + 12.0),
             vec2(width - 28.0, 44.0),
         );
-        if cfg!(target_os = "linux") && self.page == Page::Settings {
-            let mark = row.left_center() + vec2(21.0, 0.0);
-            ui.painter()
-                .circle_stroke(mark, 10.0, Stroke::new(1.5, SIDEBAR_TEXT));
-            ui.painter()
-                .circle_filled(mark + vec2(8.0, -7.0), 3.5, SIDEBAR_ACCENT);
-            ui.painter().text(
-                row.left_center() + vec2(42.0, 0.0),
-                Align2::LEFT_CENTER,
-                "Orb",
-                egui::FontId::proportional(23.0),
-                SIDEBAR_TEXT,
-            );
-            ui.painter().hline(
-                row.x_range(),
-                row.bottom() + 3.0,
-                Stroke::new(1.0, Color32::from_gray(49)),
-            );
+        let show_close = !(cfg!(target_os = "linux") && self.page == Page::Settings);
+        let collapse = Rect::from_min_size(row.right_top() - vec2(44.0, 0.0), vec2(44.0, 44.0));
+        let search = if show_close {
+            Rect::from_min_max(row.min, collapse.left_bottom())
         } else {
-            let collapse = Rect::from_min_size(row.right_top() - vec2(44.0, 0.0), vec2(44.0, 44.0));
-            let search = Rect::from_min_max(row.min, collapse.left_bottom());
-            let focused = ui.memory(|memory| memory.has_focus(search_id));
-            let outline = Color32::from_rgb(65, 63, 70);
-            ui.painter().rect(
-                row,
-                0,
-                Color32::from_rgb(20, 20, 24),
-                Stroke::new(1.0, if focused { SIDEBAR_ACCENT } else { outline }),
-                StrokeKind::Inside,
-            );
+            row
+        };
+        let focused = ui.memory(|memory| memory.has_focus(search_id));
+        let outline = Color32::from_rgb(65, 63, 70);
+        ui.painter().rect(
+            row,
+            0,
+            Color32::from_rgb(20, 20, 24),
+            Stroke::new(1.0, if focused { SIDEBAR_ACCENT } else { outline }),
+            StrokeKind::Inside,
+        );
+        if show_close {
             let close = ui.interact(
                 collapse,
                 ui.scope_id().with("sidebar-close"),
@@ -897,31 +884,31 @@ impl Orb {
                 NavigationIcon::Back,
                 SIDEBAR_ACCENT,
             );
-
-            let lens = search.left_center() + vec2(17.0, -1.5);
-            let lens_stroke = Stroke::new(1.7, SIDEBAR_ACCENT);
-            ui.painter().circle_stroke(lens, 5.0, lens_stroke);
-            ui.painter()
-                .line_segment([lens + vec2(3.5, 3.5), lens + vec2(7.0, 7.0)], lens_stroke);
-            ui.scope(|ui| {
-                ui.visuals_mut().weak_text_color = Some(SIDEBAR_MUTED);
-                let text =
-                    Rect::from_min_max(search.min + vec2(34.0, 0.0), search.max - vec2(8.0, 0.0));
-                ui.put(
-                    text,
-                    TextEdit::singleline(&mut self.search)
-                        .id(search_id)
-                        .hint_text("Search…")
-                        .desired_width(text.width())
-                        .frame(Frame::NONE)
-                        .align(Align2::LEFT_CENTER),
-                );
-            });
             if close.clicked() {
                 ui.memory_mut(|memory| memory.surrender_focus(search_id));
                 self.sidebar_open = false;
             }
         }
+
+        let lens = search.left_center() + vec2(17.0, -1.5);
+        let lens_stroke = Stroke::new(1.7, SIDEBAR_ACCENT);
+        ui.painter().circle_stroke(lens, 5.0, lens_stroke);
+        ui.painter()
+            .line_segment([lens + vec2(3.5, 3.5), lens + vec2(7.0, 7.0)], lens_stroke);
+        ui.scope(|ui| {
+            ui.visuals_mut().weak_text_color = Some(SIDEBAR_MUTED);
+            let text =
+                Rect::from_min_max(search.min + vec2(34.0, 0.0), search.max - vec2(8.0, 0.0));
+            ui.put(
+                text,
+                TextEdit::singleline(&mut self.search)
+                    .id(search_id)
+                    .hint_text("Search…")
+                    .desired_width(text.width())
+                    .frame(Frame::NONE)
+                    .align(Align2::LEFT_CENTER),
+            );
+        });
 
         let home_row =
             Rect::from_min_size(row.left_bottom() + vec2(0.0, 10.0), vec2(row.width(), 44.0));
@@ -1235,6 +1222,11 @@ impl eframe::App for Orb {
         #[cfg(target_os = "linux")]
         {
             self.projects.begin_linux_frame(ui.ctx());
+            if ui.input_mut(|input| input.consume_key(Modifiers::NONE, Key::F11)) {
+                let fullscreen = ui.input(|input| input.viewport().fullscreen.unwrap_or(false));
+                ui.ctx()
+                    .send_viewport_cmd(egui::ViewportCommand::Fullscreen(!fullscreen));
+            }
             if ui.input_mut(|input| input.consume_key(Modifiers::CTRL, Key::B)) {
                 self.sidebar_open = !self.sidebar_open;
             }
@@ -1279,13 +1271,36 @@ impl eframe::App for Orb {
                     0.18,
                 );
                 let drawer_visible = self.sidebar_open || progress > 0.0;
-                let body_bounds = if cfg!(target_os = "linux") {
-                    Rect::from_min_max(
-                        pos2(safe.left() + sidebar_width(screen) * progress, safe.top()),
-                        safe.max,
-                    )
-                } else {
-                    safe
+                #[cfg(target_os = "android")]
+                let body_bounds = safe;
+                #[cfg(target_os = "linux")]
+                let body_bounds = {
+                    linux::window_tabs::resize_edges(ui, screen);
+                    let content_left = safe.left() + sidebar_width(screen) * progress;
+                    let bar = Rect::from_min_max(
+                        pos2(content_left, safe.top()),
+                        pos2(safe.right(), safe.top() + linux::window_tabs::HEIGHT),
+                    );
+                    let actions = linux::window_tabs::show(
+                        ui,
+                        bar,
+                        self.projects.tabs(),
+                        self.page == Page::Projects,
+                    );
+                    if let Some(index) = actions.close {
+                        self.projects.close_tab(index);
+                    }
+                    if let Some(index) = actions.focus {
+                        self.desktops.viewer = None;
+                        self.projects.focus_tab(index);
+                        self.page = Page::Projects;
+                    }
+                    if actions.browse {
+                        self.desktops.viewer = None;
+                        self.projects.show_catalog();
+                        self.page = Page::Projects;
+                    }
+                    Rect::from_min_max(pos2(content_left, bar.bottom()), safe.max)
                 };
                 let body = if drawer_visible && cfg!(target_os = "android") {
                     UiBuilder::new().disabled()

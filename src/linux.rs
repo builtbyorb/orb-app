@@ -1,4 +1,5 @@
 pub(super) mod settings;
+pub(super) mod window_tabs;
 
 use crate::{run, servers, tailnet};
 use std::{
@@ -50,6 +51,7 @@ pub fn run_linux() -> Result<(), Box<dyn std::error::Error>> {
     let (width, height) = icon.dimensions();
     let viewport = ViewportBuilder::default()
         .with_app_id("orb")
+        .with_decorations(false)
         .with_inner_size([1160.0, 760.0])
         .with_min_inner_size([740.0, 440.0])
         .with_icon(IconData {
