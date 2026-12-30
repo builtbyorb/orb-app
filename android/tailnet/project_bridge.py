@@ -200,6 +200,31 @@ def project_activity():
             if PROJECT.fullmatch(pid)}
 
 
+
+def completed_turns(turns):
+    if not isinstance(turns, list) or len(turns) > 128:
+        raise ValueError("Invalid turn status request.")
+    db_path = RUNNER / "runner.sqlite"
+    if not db_path.is_file():
+        return {"done": []}
+    with closing(sqlite3.connect(db_path.as_uri() + "?mode=ro", uri=True, timeout=3)) as db:
+        # A steered message is recorded in accepted, while its parent turn is in queue.
+        response = {"done": [], "unknown": []}
+        for turn in turns:
+            turn_id, pid = turn["id"], turn["pid"]
+            if not PROJECT.fullmatch(turn_id) or not PROJECT.fullmatch(pid):
+                continue
+            accepted = db.execute("SELECT 1 FROM accepted WHERE id=? AND pid=?",
+                                  (turn_id, pid)).fetchone()
+            if not accepted:
+                response["unknown"].append(turn_id)
+            elif not db.execute("SELECT 1 FROM queue WHERE id=? OR (? AND pid=? AND started=1)",
+                                (turn_id, turn.get("steer") is True, pid)).fetchone():
+                response["done"].append(turn_id)
+        return response
+
+
+
 def browse_folders(location):
     if location is None:
         projects = HOME / "Projects"
@@ -540,6 +565,9 @@ def main():
         return
     if mode == "activity":
         emit(dict(activity=project_activity()))
+        return
+    if mode == "completed_turns":
+        emit(completed_turns(req["turns"]))
         return
     root = pathlib.Path(req["root"])
     if not root.is_absolute() or not root.is_dir():

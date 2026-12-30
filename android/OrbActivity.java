@@ -1,6 +1,11 @@
 package io.github.builtbyorb.orb;
 
+import android.Manifest;
 import android.app.Dialog;
+import android.app.Notification;
+import android.app.NotificationChannel;
+import android.app.NotificationManager;
+import android.app.Service;
 import android.app.NativeActivity;
 import android.app.PendingIntent;
 import android.content.BroadcastReceiver;
@@ -9,6 +14,7 @@ import android.content.ClipboardManager;
 import android.content.Context;
 import android.content.Intent;
 import android.content.pm.PackageInstaller;
+import android.content.pm.PackageManager;
 import android.database.Cursor;
 import android.graphics.Bitmap;
 import android.graphics.BitmapFactory;
@@ -22,6 +28,7 @@ import android.net.Network;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
+import android.os.IBinder;
 import android.provider.OpenableColumns;
 import android.provider.Settings;
 import android.text.Editable;
@@ -61,6 +68,8 @@ import java.util.UUID;
 import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicReference;
 import org.json.JSONArray;
 import org.json.JSONException;
@@ -91,6 +100,145 @@ public final class OrbActivity extends NativeActivity {
     private String composerKey;
     private boolean updatingComposer;
     private String composerHint = "";
+
+    private static final String BACKGROUND_PREFS = "orb-background";
+    private static final String BACKGROUND_ENABLED = "enabled";
+    private static final int NOTIFICATIONS_PERMISSION = 3;
+    private static volatile boolean activityVisible;
+    private static native void appInBackground(boolean background);
+    private static native void enableTurnWatch(boolean enabled);
+    private static native int checkFinishedTurns();
+
+    public boolean backgroundConnectionEnabled() {
+        return getSharedPreferences(BACKGROUND_PREFS, MODE_PRIVATE)
+                .getBoolean(BACKGROUND_ENABLED, false);
+    }
+
+    public void setBackgroundConnection(boolean enabled) {
+        runOnUiThread(() -> {
+            getSharedPreferences(BACKGROUND_PREFS, MODE_PRIVATE).edit()
+                    .putBoolean(BACKGROUND_ENABLED, enabled).apply();
+            Intent service = new Intent(this, BackgroundConnection.class);
+            if (enabled) {
+                startBackgroundConnection();
+                if (Build.VERSION.SDK_INT >= 33 && checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS)
+                        != PackageManager.PERMISSION_GRANTED) {
+                    requestPermissions(new String[]{Manifest.permission.POST_NOTIFICATIONS},
+                            NOTIFICATIONS_PERMISSION);
+                }
+            } else {
+                stopService(service);
+            }
+            composerChanged();
+        });
+    }
+
+    private void startBackgroundConnection() {
+        try {
+            startForegroundService(new Intent(this, BackgroundConnection.class));
+        } catch (IllegalStateException | SecurityException error) {
+            Toast.makeText(this, "Android couldn’t start the background connection.",
+                    Toast.LENGTH_SHORT).show();
+        }
+    }
+
+    @Override
+    protected void onStart() {
+        super.onStart();
+        activityVisible = true;
+        appInBackground(false);
+        if (backgroundConnectionEnabled()) startBackgroundConnection();
+    }
+
+    @Override
+    protected void onStop() {
+        activityVisible = false;
+        appInBackground(true);
+        super.onStop();
+    }
+
+    public static final class BackgroundConnection extends Service {
+        private static final String CONNECTION_CHANNEL = "orb_connection";
+        private static final String TURN_CHANNEL = "orb_turns";
+        private static final int CONNECTION_NOTIFICATION = 10;
+        private static final int TURN_NOTIFICATION = 11;
+        private static final String STOP = "io.github.builtbyorb.orb.BACKGROUND_STOP";
+        private ScheduledExecutorService worker;
+        private volatile boolean active;
+
+        @Override
+        public void onCreate() {
+            super.onCreate();
+            System.loadLibrary("orbts");
+            NotificationManager manager = getSystemService(NotificationManager.class);
+            NotificationChannel connection = new NotificationChannel(CONNECTION_CHANNEL,
+                    "Background connection", NotificationManager.IMPORTANCE_LOW);
+            connection.setSound(null, null);
+            manager.createNotificationChannel(connection);
+            NotificationChannel turns = new NotificationChannel(TURN_CHANNEL,
+                    "Codex completions", NotificationManager.IMPORTANCE_DEFAULT);
+            manager.createNotificationChannel(turns);
+        }
+
+        private PendingIntent openOrb() {
+            return PendingIntent.getActivity(this, 0,
+                    new Intent(this, OrbActivity.class).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK
+                            | Intent.FLAG_ACTIVITY_CLEAR_TOP | Intent.FLAG_ACTIVITY_SINGLE_TOP),
+                    PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
+        }
+
+        @Override
+        public int onStartCommand(Intent intent, int flags, int startId) {
+            if (intent != null && STOP.equals(intent.getAction())) {
+                getSharedPreferences(BACKGROUND_PREFS, MODE_PRIVATE).edit()
+                        .putBoolean(BACKGROUND_ENABLED, false).apply();
+                stopSelf();
+                return START_NOT_STICKY;
+            }
+            if (worker != null) return START_NOT_STICKY;
+            PendingIntent stop = PendingIntent.getService(this, 1,
+                    new Intent(this, BackgroundConnection.class).setAction(STOP),
+                    PendingIntent.FLAG_IMMUTABLE);
+            Notification notification = new Notification.Builder(this, CONNECTION_CHANNEL)
+                    .setSmallIcon(android.R.drawable.ic_menu_share)
+                    .setContentTitle("Orb background connection")
+                    .setContentText("Keeping your private connection available")
+                    .setContentIntent(openOrb()).setOngoing(true).setOnlyAlertOnce(true)
+                    .addAction(new Notification.Action.Builder(null, "Stop background connection", stop).build())
+                    .build();
+            startForeground(CONNECTION_NOTIFICATION, notification);
+            active = true;
+            enableTurnWatch(true);
+            worker = Executors.newSingleThreadScheduledExecutor();
+            worker.scheduleWithFixedDelay(this::checkTurns, 10, 25, TimeUnit.SECONDS);
+            return START_NOT_STICKY;
+        }
+
+        private void checkTurns() {
+            int count = checkFinishedTurns();
+            if (!active || count == 0 || activityVisible) return;
+            if (Build.VERSION.SDK_INT >= 33 && checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS)
+                    != PackageManager.PERMISSION_GRANTED) return;
+            Notification notification = new Notification.Builder(this, TURN_CHANNEL)
+                    .setSmallIcon(android.R.drawable.stat_notify_chat)
+                    .setContentTitle(count == 1 ? "Codex turn finished" : "Codex turns finished")
+                    .setContentText("Open Orb to see the result.")
+                    .setVisibility(Notification.VISIBILITY_PRIVATE)
+                    .setContentIntent(openOrb()).setAutoCancel(true).build();
+            getSystemService(NotificationManager.class).notify(TURN_NOTIFICATION, notification);
+        }
+
+        @Override public IBinder onBind(Intent intent) { return null; }
+
+        @Override
+        public void onDestroy() {
+            active = false;
+            enableTurnWatch(false);
+            if (worker != null) worker.shutdownNow();
+            stopForeground(STOP_FOREGROUND_REMOVE);
+            super.onDestroy();
+        }
+    }
 
     private static native void composerChanged();
     private static native void defaultLink(String info);

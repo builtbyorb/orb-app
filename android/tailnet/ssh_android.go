@@ -10,6 +10,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"time"
 	"unsafe"
 
 	"golang.org/x/crypto/ssh"
@@ -160,13 +161,49 @@ func OrbSSHStart(id, user, identity, pinned *C.char, port C.int, password *C.cha
 				delete(sshJobs, peerID)
 			}
 		}()
-		runSSH(ctx, dial, req, job.trust, func(result sshUpdate) {
-			sshMu.Lock()
-			defer sshMu.Unlock()
-			if ctx.Err() == nil && sshJobs[peerID] == job {
-				job.state = result
+		delay := 3 * time.Second
+		for {
+			var retryable bool
+			runSSH(ctx, dial, req, job.trust, func(result sshUpdate) {
+				sshMu.Lock()
+				defer sshMu.Unlock()
+				if ctx.Err() == nil && sshJobs[peerID] == job {
+					job.state = result
+				}
+				retryable = result.Retryable
+				if result.State == "connected" {
+					req.pinned = result.Fingerprint
+					delay = 3 * time.Second
+				}
+			})
+			if ctx.Err() != nil || req.install || req.pinned == "" || !retryable || !backgroundConnectionActive() {
+				return
 			}
-		})
+			sshMu.Lock()
+			if sshJobs[peerID] == job {
+				job.client = nil
+			}
+			sshMu.Unlock()
+			timer := time.NewTimer(delay)
+			select {
+			case <-ctx.Done():
+				timer.Stop()
+				return
+			case <-timer.C:
+			}
+			if !backgroundConnectionActive() {
+				return
+			}
+			delay = min(delay*2, time.Minute)
+			mu.Lock()
+			for _, device := range peers {
+				if device.ID == peerID && device.IP != "" {
+					req.address = net.JoinHostPort(device.IP, strconv.Itoa(int(port)))
+					break
+				}
+			}
+			mu.Unlock()
+		}
 	}()
 	return 1
 }

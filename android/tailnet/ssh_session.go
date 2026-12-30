@@ -7,6 +7,7 @@ import (
 	"net"
 	"os"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"golang.org/x/crypto/ssh"
@@ -25,6 +26,8 @@ type sshUpdate struct {
 	VitalsUnavailable bool           `json:"vitals_unavailable,omitempty"`
 	Desktop           *desktopUpdate `json:"desktop,omitempty"`
 }
+
+var appInBackground atomic.Bool
 
 type sshRequest struct {
 	clientReady                     func(*ssh.Client)
@@ -173,6 +176,11 @@ func runSSH(ctx context.Context, dial sshDial, req sshRequest, trust <-chan stri
 			_ = transport.SetDeadline(time.Now().Add(45 * time.Second))
 			req.reportDesktop(result)
 		case <-sample.C:
+			if appInBackground.Load() {
+				counters = vitalsCounters{}
+				sample.Reset(5 * time.Second)
+				continue
+			}
 			update := sshUpdate{State: "connected", Fingerprint: fingerprint}
 			_ = transport.SetDeadline(time.Now().Add(8 * time.Second))
 			session, err := client.NewSession()

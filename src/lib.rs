@@ -594,10 +594,33 @@ impl Orb {
                         }
                         self.tailnet.show(ui);
                         ui.add_space(12.0);
+                        self.background_connection_settings(ui);
+                        ui.add_space(12.0);
                         self.ssh_key.show(ui, &self.activity);
                     });
             },
         );
+    }
+
+    fn background_connection_settings(&self, ui: &mut Ui) {
+        let vm = unsafe { jni::JavaVM::from_raw(self.activity.vm_as_ptr().cast()) };
+        let raw = self.activity.activity_as_ptr() as jni::sys::jobject;
+        let _ = vm.attach_current_thread(|env| {
+            let activity = unsafe { env.as_cast_raw::<JObject>(&raw)? };
+            let mut enabled = env.call_method(
+                &activity, jni_str!("backgroundConnectionEnabled"), jni_sig!("()Z"), &[],
+            )?.z()?;
+            Frame::NONE.stroke(Stroke::new(1.0, Color32::from_gray(49)))
+                .fill(Color32::from_rgb(22, 22, 27)).inner_margin(14).show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    if ui.checkbox(&mut enabled, "Keep connection in background").changed() {
+                        let _ = env.call_method(&activity, jni_str!("setBackgroundConnection"),
+                            jni_sig!("(Z)V"), &[enabled.into()]);
+                    }
+                    ui.weak("Keeps Orb connected and plays a notification when a Codex turn you sent finishes.");
+                });
+            Ok::<_, jni::errors::Error>(())
+        });
     }
 
     fn sidebar(&mut self, ui: &mut Ui, screen: Rect, safe: Rect, progress: f32) {

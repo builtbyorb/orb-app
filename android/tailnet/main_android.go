@@ -173,7 +173,7 @@ func (run *connection) connect(ctx context.Context, root string) {
 	run.node = node
 	mu.Unlock()
 
-	timer := time.NewTicker(2 * time.Second)
+	timer := time.NewTimer(2 * time.Second)
 	defer timer.Stop()
 	for ctx.Err() == nil {
 		check, cancel := context.WithTimeout(ctx, 4*time.Second)
@@ -196,6 +196,11 @@ func (run *connection) connect(ctx context.Context, root string) {
 			login, cancel := context.WithTimeout(ctx, 5*time.Second)
 			_ = client.StartLoginInteractive(login)
 			cancel()
+		}
+		if appInBackground.Load() {
+			timer.Reset(12 * time.Second)
+		} else {
+			timer.Reset(2 * time.Second)
 		}
 	}
 }

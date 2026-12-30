@@ -52,7 +52,7 @@ func OrbProjectStart(peer, request *C.char) C.ulonglong {
 		return 0
 	}
 	payload := C.GoString(request)
-	var req struct{ Mode string }
+	var req struct{ Mode, PID string }
 	if json.Unmarshal([]byte(payload), &req) != nil {
 		return 0
 	}
@@ -90,7 +90,7 @@ func OrbProjectStart(peer, request *C.char) C.ulonglong {
 		script, _ := json.Marshal(promptSuggestion)
 		bridge = "PROMPT_SUGGESTION = " + string(script) + "\n" + bridge
 	}
-	go runProjectStream(ctx, client, stream, payload, bridge)
+	go runProjectStream(ctx, client, stream, payload, bridge, C.GoString(peer), req.PID)
 	return C.ulonglong(id)
 }
 
@@ -199,7 +199,7 @@ func OrbProjectRead(id C.ulonglong, buf *C.char, size C.int) C.int {
 	return C.int(n)
 }
 
-func runProjectStream(ctx context.Context, client *ssh.Client, stream *projectStream, request, bridge string) {
+func runProjectStream(ctx context.Context, client *ssh.Client, stream *projectStream, request, bridge, host, pid string) {
 	defer close(stream.output)
 	defer stream.cancel()
 	send := func(data []byte) bool {
@@ -249,6 +249,9 @@ func runProjectStream(ctx context.Context, client *ssh.Client, stream *projectSt
 					writeError <- err
 					session.Close()
 					return
+				}
+				if pid != "" {
+					watchSubmittedTurn(host, pid, message.line)
 				}
 			case <-ctx.Done():
 				return
