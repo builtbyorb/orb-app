@@ -664,7 +664,7 @@ impl Orb {
         };
         toggle.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, label));
         if toggle.hovered() || toggle.has_focus() {
-            ui.painter().rect_filled(menu, 8.0, linux::settings::CARD);
+            ui.painter().rect_filled(menu, 0.0, linux::settings::CARD);
         }
         paint_navigation_icon(
             ui.painter(),
@@ -687,6 +687,7 @@ impl Orb {
                 .layout(Layout::top_down(Align::Min)),
             |ui| {
                 ui.set_clip_rect(ui.clip_rect().intersect(body));
+                linux::settings::square_corners(ui);
                 egui::ScrollArea::vertical()
                     .id_salt("linux-settings")
                     .auto_shrink([false, false])

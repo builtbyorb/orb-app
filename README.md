@@ -16,6 +16,12 @@ With Rust, Go 1.27.4 or newer, a C toolchain, and Python 3 installed, run `bash 
 
 Orb stores window navigation in `${XDG_CONFIG_HOME:-~/.config}/orb` and local data in `${XDG_DATA_HOME:-~/.local/share}/orb`. Run the same install script to update a Linux build.
 
+## Using Orb on more than one device
+
+Connect both devices to the same server using the same SSH account and open the same project. The server keeps the chat history and running desktops. Orb also syncs that project’s selected chat desktop, model, and reasoning effort. Changes made offline sync when Orb reconnects.
+
+Unsent messages, attachments, access permissions, interface scale, and credentials stay on the device where they were set.
+
 ## Android build
 
 Install Go 1.27.4 or newer for the embedded Tailscale library. Install the Rust `aarch64-linux-android` target, JDK, Android SDK 35, Build Tools 35.0.0, and NDK 28.2.13676358. The build script runs on Linux and uses `zip`.

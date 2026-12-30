@@ -390,7 +390,7 @@ impl Tailnet {
         )
         .fill(crate::SIDEBAR_ACCENT)
         .min_size(vec2(164.0_f32.min(ui.available_width()), 38.0))
-        .corner_radius(9.0);
+        .corner_radius(0);
         if ui
             .add_enabled(state != State::Stopping && !self.forgetting, button)
             .clicked()

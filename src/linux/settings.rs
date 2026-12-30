@@ -11,8 +11,20 @@ pub(crate) fn panel() -> Frame {
     Frame::NONE
         .fill(CARD)
         .stroke(Stroke::new(1.0, BORDER))
-        .corner_radius(12.0)
+        .corner_radius(0)
         .inner_margin(Margin::symmetric(18, 15))
+}
+
+pub(crate) fn square_corners(ui: &mut Ui) {
+    let visuals = ui.visuals_mut();
+    let square = egui::CornerRadius::ZERO;
+    visuals.window_corner_radius = square;
+    visuals.menu_corner_radius = square;
+    visuals.widgets.noninteractive.corner_radius = square;
+    visuals.widgets.inactive.corner_radius = square;
+    visuals.widgets.hovered.corner_radius = square;
+    visuals.widgets.active.corner_radius = square;
+    visuals.widgets.open.corner_radius = square;
 }
 
 pub(crate) enum SettingRow {

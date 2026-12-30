@@ -592,6 +592,46 @@ def bridge(join, source):
                 output(line)
 
 
+def validate_chat_preferences(values):
+    if not isinstance(values, dict) or values.keys() - {"desktop", "model", "effort"}:
+        raise ValueError("Invalid chat preferences.")
+    for key, value in values.items():
+        if key == "desktop":
+            if value is not None and (not isinstance(value, str) or not DESKTOP.fullmatch(value)):
+                raise ValueError("Invalid desktop ID.")
+        elif not isinstance(value, str) or len(value) > 128:
+            raise ValueError("Invalid chat setting.")
+
+
+def chat_preferences(pid, changes, defaults):
+    if not isinstance(pid, str) or not PROJECT.fullmatch(pid):
+        raise ValueError("Invalid project ID.")
+    validate_chat_preferences(changes)
+    validate_chat_preferences(defaults)
+
+    os.umask(0o077)
+    storage = SHARE / "orb"
+    storage.mkdir(mode=0o700, parents=True, exist_ok=True)
+    with closing(sqlite3.connect(storage / "chat-preferences.sqlite3")) as db:
+        db.execute("CREATE TABLE IF NOT EXISTS preferences "
+                   "(project TEXT NOT NULL, field TEXT NOT NULL, value TEXT NOT NULL, "
+                   "PRIMARY KEY (project, field))")
+        with db:
+            if defaults:
+                db.executemany(
+                    "INSERT OR IGNORE INTO preferences (project, field, value) VALUES (?, ?, ?)",
+                    ((pid, field, json.dumps(value)) for field, value in defaults.items()),
+                )
+            if changes:
+                db.executemany(
+                    "INSERT INTO preferences (project, field, value) VALUES (?, ?, ?) "
+                    "ON CONFLICT (project, field) DO UPDATE SET value = excluded.value",
+                    ((pid, field, json.dumps(value)) for field, value in changes.items()),
+                )
+            rows = db.execute("SELECT field, value FROM preferences WHERE project = ?", (pid,))
+            return dict(preferences={field: json.loads(value) for field, value in rows})
+
+
 def main():
     # Keep the relay's buffer separate from Python's standard stream shutdown.
     source = open(sys.stdin.fileno(), "rb", closefd=False)
@@ -611,6 +651,9 @@ def main():
         return
     if mode == "activity":
         emit(dict(activity=project_activity()))
+        return
+    if mode == "chat_preferences":
+        emit(chat_preferences(req["pid"], req["changes"], req.get("defaults", {})))
         return
     if mode == "completed_turns":
         emit(completed_turns(req["turns"]))

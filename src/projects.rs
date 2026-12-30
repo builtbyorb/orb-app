@@ -1,6 +1,7 @@
 mod commands;
 #[cfg(target_os = "linux")]
 mod linux_input;
+mod preferences;
 
 #[cfg(target_os = "android")]
 use crate::OrbPlatform;
@@ -163,6 +164,8 @@ struct PickedAttachments {
 struct Saved {
     active: Option<Selection>,
     drafts: BTreeMap<String, Draft>,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pending_preferences: BTreeMap<String, preferences::Patch>,
 }
 
 #[derive(Default)]
@@ -1029,6 +1032,7 @@ pub(super) struct Projects {
     saved: Saved,
     catalog: BTreeMap<String, Catalog>,
     chat: Option<Chat>,
+    preferences: BTreeMap<String, preferences::Sync>,
     folder: Option<FolderDialog>,
     query: String,
     save_error: bool,
@@ -1057,6 +1061,7 @@ impl Projects {
             path,
             saved,
             chat,
+            preferences: BTreeMap::new(),
             catalog: BTreeMap::new(),
             folder: None,
             query: String::new(),
@@ -1286,9 +1291,64 @@ impl Projects {
         servers: &crate::servers::Servers,
         network: crate::tailnet::State,
     ) {
+        let active = self.chat.as_ref().map(|chat| chat.selected.key());
+        let background: Vec<_> = self
+            .saved
+            .pending_preferences
+            .keys()
+            .filter(|key| Some(*key) != active.as_ref())
+            .cloned()
+            .collect();
+        let mut background_changed = false;
+        for key in background {
+            let Some((host, project)) = key.rsplit_once('/') else {
+                continue;
+            };
+            let link = ProjectLink::from_host(servers, network, host);
+            let draft = self.saved.drafts.entry(key.clone()).or_default();
+            let pending = self
+                .saved
+                .pending_preferences
+                .entry(key.clone())
+                .or_default();
+            background_changed |= self.preferences.entry(key.clone()).or_default().poll(
+                host,
+                project,
+                link == ProjectLink::Connected,
+                draft,
+                pending,
+            );
+            if pending.is_empty() {
+                self.saved.pending_preferences.remove(&key);
+            } else if link == ProjectLink::Connected {
+                ctx.request_repaint_after(Duration::from_millis(500));
+            }
+        }
+        self.preferences.retain(|key, _| {
+            Some(key) == active.as_ref() || self.saved.pending_preferences.contains_key(key)
+        });
+        if background_changed {
+            self.save();
+        }
         if let Some(chat) = &mut self.chat {
             let link = ProjectLink::from_host(servers, network, &chat.selected.host);
-            let draft = self.saved.drafts.entry(chat.selected.key()).or_default();
+            let key = chat.selected.key();
+            let draft = self.saved.drafts.entry(key.clone()).or_default();
+            let pending = self
+                .saved
+                .pending_preferences
+                .entry(key.clone())
+                .or_default();
+            let synced = self.preferences.entry(key.clone()).or_default().poll(
+                &chat.selected.host,
+                &chat.selected.project.pid,
+                link == ProjectLink::Connected,
+                draft,
+                pending,
+            );
+            if pending.is_empty() {
+                self.saved.pending_preferences.remove(&key);
+            }
             let before = (draft.text.len(), draft.attachments.len());
             chat.poll(draft, link);
             chat.commands.poll(
@@ -1302,7 +1362,8 @@ impl Projects {
             chat.poll_suggestion(draft);
             chat.poll_image(ctx);
             ctx.request_repaint_after(Duration::from_millis(if chat.running { 55 } else { 300 }));
-            if (draft.text.len(), draft.attachments.len()) != before
+            if synced
+                || (draft.text.len(), draft.attachments.len()) != before
                 || std::mem::take(&mut chat.commands.draft_changed)
             {
                 self.save();
@@ -1374,7 +1435,8 @@ impl Projects {
             let key = chat.selected.key();
             #[cfg(target_os = "android")]
             let text_height = self.composer.text_height(&key, ui.ctx().pixels_per_point());
-            let draft = self.saved.drafts.entry(key).or_default();
+            let draft = self.saved.drafts.entry(key.clone()).or_default();
+            let previous_preferences = preferences::values(draft);
             #[cfg(target_os = "linux")]
             let text_height = ui
                 .painter()
@@ -1418,6 +1480,8 @@ impl Projects {
                         self.save_error,
                         text_height,
                         &mut self.composer_rect,
+                        #[cfg(target_os = "linux")]
+                        &mut self.picker,
                     )
                 },
             );
@@ -1426,6 +1490,25 @@ impl Projects {
                 && popup.intersects(*editor)
             {
                 *covered = true;
+            }
+            let current = preferences::values(draft);
+            let model_changed = ["model", "effort"]
+                .iter()
+                .any(|field| current.get(*field) != previous_preferences.get(*field));
+            let changes: preferences::Patch = current
+                .into_iter()
+                .filter(|(field, value)| {
+                    previous_preferences.get(field) != Some(value)
+                        || (model_changed && matches!(field.as_str(), "model" | "effort"))
+                })
+                .collect();
+            if !changes.is_empty() {
+                self.saved
+                    .pending_preferences
+                    .entry(key.clone())
+                    .or_default()
+                    .extend(changes);
+                self.preferences.entry(key).or_default().wake();
             }
             if (
                 draft.model.clone(),
@@ -2823,6 +2906,7 @@ fn chat_view(
     save_error: bool,
     text_height: f32,
     composer_rect: &mut Option<(Rect, bool)>,
+    #[cfg(target_os = "linux")] picker: &mut linux_input::Picker,
 ) {
     let bounds = ui.max_rect();
     let (_, detail, busy) = chat_status(chat);
@@ -3107,7 +3191,7 @@ fn chat_view(
                     }
                     #[cfg(target_os = "linux")]
                     ui.add_enabled_ui(chat.image.is_none() && !chat.commands.goal_modal, |ui| {
-                        linux_input::editor(ui, editor, chat, draft);
+                        linux_input::editor(ui, editor, chat, draft, picker);
                     });
                     if show_suggestion {
                         ui.horizontal(|ui| {

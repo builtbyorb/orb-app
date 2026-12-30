@@ -68,7 +68,7 @@ impl SshKeyCard {
                     ui.add_space(8.0);
                     Frame::NONE
                         .fill(Color32::from_gray(20))
-                        .corner_radius(8.0)
+                        .corner_radius(if cfg!(target_os = "linux") { 0 } else { 8 })
                         .inner_margin(Margin::same(10))
                         .show(ui, |ui| {
                             ui.set_min_width(ui.available_width());
