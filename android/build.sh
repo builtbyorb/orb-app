@@ -24,12 +24,15 @@ export CARGO_TARGET_AARCH64_LINUX_ANDROID_RUSTFLAGS="-Lnative=$libs -C link-arg=
 )
 
 cargo build --locked --release --lib --target aarch64-linux-android --target-dir target
-mkdir -p "$out/classes" "$out/lib/arm64-v8a"
+mkdir -p "$out/classes" "$out/generated" "$out/lib/arm64-v8a"
 cp target/aarch64-linux-android/release/liborb_app.so "$out/lib/arm64-v8a/"
 
-"$tools/aapt" package -f -M android/AndroidManifest.xml -S android/res -A android/assets -I "$platform" -F "$out/base.apk"
-javac --release 8 -cp "$platform" -d "$out/classes" android/OrbActivity.java
-"$tools/d8" --lib "$platform" --min-api 28 --output "$out"     "$out"/classes/io/github/builtbyorb/orb/OrbActivity*.class
+"$tools/aapt" package -f -m -M android/AndroidManifest.xml -S android/res -A android/assets -I "$platform" -J "$out/generated" -F "$out/base.apk"
+package_path=io/github/builtbyorb/orb
+javac --release 8 -cp "$platform" -d "$out/classes" \
+    android/OrbActivity.java "$out/generated/$package_path/R.java"
+"$tools/d8" --lib "$platform" --min-api 28 --output "$out" \
+    "$out/classes/$package_path"/OrbActivity*.class "$out/classes/$package_path"/R*.class
 cd "$out"
 zip -q -0 base.apk classes.dex lib/arm64-v8a/liborb_app.so lib/arm64-v8a/liborbts.so
 "$tools/zipalign" -f -P 16 4 base.apk aligned.apk

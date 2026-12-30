@@ -247,7 +247,7 @@ public final class OrbActivity extends NativeActivity {
                     new Intent(this, BackgroundConnection.class).setAction(STOP),
                     PendingIntent.FLAG_IMMUTABLE);
             Notification notification = new Notification.Builder(this, CONNECTION_CHANNEL)
-                    .setSmallIcon(android.R.drawable.ic_menu_share)
+                    .setSmallIcon(R.drawable.ic_orb_notification)
                     .setContentTitle("Orb background connection")
                     .setContentText("Keeping your private connection available")
                     .setContentIntent(openOrb()).setOngoing(true).setOnlyAlertOnce(true)
@@ -269,7 +269,7 @@ public final class OrbActivity extends NativeActivity {
             if (Build.VERSION.SDK_INT >= 33 && checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS)
                     != PackageManager.PERMISSION_GRANTED) return;
             Notification notification = new Notification.Builder(this, TURN_CHANNEL)
-                    .setSmallIcon(android.R.drawable.stat_notify_chat)
+                    .setSmallIcon(R.drawable.ic_orb_notification)
                     .setContentTitle(count == 1 ? "Codex turn finished" : "Codex turns finished")
                     .setContentText("Open Orb to see the result.")
                     .setVisibility(Notification.VISIBILITY_PRIVATE)
