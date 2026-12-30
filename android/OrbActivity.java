@@ -9,6 +9,7 @@ import android.content.ClipboardManager;
 import android.content.Context;
 import android.content.Intent;
 import android.content.pm.PackageInstaller;
+import android.database.Cursor;
 import android.graphics.Color;
 import android.graphics.drawable.ColorDrawable;
 import android.graphics.Rect;
@@ -19,6 +20,7 @@ import android.net.Network;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
+import android.provider.OpenableColumns;
 import android.provider.Settings;
 import android.text.Editable;
 import android.text.InputType;
@@ -35,16 +37,25 @@ import android.view.inputmethod.InputMethodManager;
 import android.widget.EditText;
 import android.widget.Toast;
 
+import java.io.File;
+import java.io.FileOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
 import java.net.URL;
 import java.security.MessageDigest;
+import java.util.LinkedHashSet;
+import java.util.Set;
+import java.util.UUID;
 import java.util.concurrent.atomic.AtomicReference;
+import org.json.JSONArray;
+import org.json.JSONException;
+import org.json.JSONObject;
 import javax.net.ssl.HttpsURLConnection;
 
 public final class OrbActivity extends NativeActivity {
     private static final int INSTALL_PERMISSION = 1;
+    private static final int PICK_ATTACHMENTS = 2;
     private static final String INSTALL_RESULT = "io.github.builtbyorb.orb.INSTALL_RESULT";
     private static volatile String status = "idle";
     private static volatile Intent confirmation;
@@ -52,6 +63,9 @@ public final class OrbActivity extends NativeActivity {
     private boolean resumed;
     private volatile int visibleWindowBottom;
     private volatile int composerTextHeight;
+    private final AtomicReference<String> attachmentResult = new AtomicReference<>();
+    private String attachmentProject;
+    private boolean importingAttachments;
     private final AtomicReference<String> composerEdit = new AtomicReference<>();
     private EditText composer;
     private Dialog composerWindow;
@@ -66,6 +80,7 @@ public final class OrbActivity extends NativeActivity {
     @Override
     protected void onCreate(Bundle savedState) {
         super.onCreate(savedState);
+        if (savedState != null) attachmentProject = savedState.getString("attachmentProject");
         System.loadLibrary("orb_app");
         Rect visibleFrame = new Rect();
         getWindow().getDecorView().getViewTreeObserver().addOnGlobalLayoutListener(() -> {
@@ -194,7 +209,7 @@ public final class OrbActivity extends NativeActivity {
         composer.setImeOptions(EditorInfo.IME_FLAG_NO_EXTRACT_UI | EditorInfo.IME_ACTION_NONE);
         composer.getViewTreeObserver().addOnPreDrawListener(() -> {
             if (composer != null && composer.getLayout() != null) {
-                int height = composer.getLayout().getHeight()
+                int height = Math.max(composer.getLayout().getHeight(), composer.getLineHeight() * 2)
                         + composer.getCompoundPaddingTop() + composer.getCompoundPaddingBottom();
                 if (composerTextHeight != height) {
                     composerTextHeight = height;
@@ -326,47 +341,99 @@ public final class OrbActivity extends NativeActivity {
         });
     }
 
-    public void pasteOrbComposer(String key) {
+    public void pickOrbAttachments(String key) {
         runOnUiThread(() -> {
-            if (composer == null || !key.equals(composerKey)) {
+            if (attachmentProject != null || importingAttachments || isFinishing() || isDestroyed()) {
                 return;
             }
-            String text = readOrbClipboard();
-            if (text == null || text.isEmpty()) {
-                Toast.makeText(this, "Clipboard has no text.", Toast.LENGTH_SHORT).show();
-                return;
+            attachmentProject = key;
+            Intent picker = new Intent(Intent.ACTION_OPEN_DOCUMENT)
+                    .addCategory(Intent.CATEGORY_OPENABLE)
+                    .setType("*/*")
+                    .putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true);
+            try {
+                startActivityForResult(picker, PICK_ATTACHMENTS);
+            } catch (RuntimeException error) {
+                attachmentProject = null;
+                Toast.makeText(this, "Android couldn’t open the file picker.", Toast.LENGTH_SHORT).show();
             }
-            int start = composer.getSelectionStart();
-            int end = composer.getSelectionEnd();
-            if (start < 0 || end < 0) {
-                start = end = composer.length();
-            }
-            composer.getText().replace(Math.min(start, end), Math.max(start, end), text.replace("\r\n", "\n"));
         });
     }
 
-    private String readOrbClipboard() {
-        ClipboardManager clipboard = getSystemService(ClipboardManager.class);
-        if (clipboard == null) {
-            return null;
+    public String takeOrbAttachments() {
+        return attachmentResult.getAndSet(null);
+    }
+
+    private void importAttachments(String key, Intent data) {
+        Set<Uri> uris = new LinkedHashSet<>();
+        ClipData clip = data.getClipData();
+        if (clip != null) {
+            for (int i = 0; i < clip.getItemCount(); i++) {
+                Uri uri = clip.getItemAt(i).getUri();
+                if (uri != null) uris.add(uri);
+            }
         }
+        if (data.getData() != null) uris.add(data.getData());
+        if (uris.isEmpty()) return;
+
+        importingAttachments = true;
+        Toast.makeText(this, "Adding attachments…", Toast.LENGTH_SHORT).show();
+        new Thread(() -> {
+            JSONArray files = new JSONArray();
+            int failed = 0;
+            File directory = new File(getFilesDir(), "chat-attachments");
+            byte[] buffer = new byte[64 * 1024];
+            for (Uri uri : uris) {
+                try {
+                    files.put(importAttachment(uri, directory, buffer));
+                } catch (IOException | JSONException | RuntimeException error) {
+                    failed++;
+                }
+            }
+            final int failedFiles = failed;
+            runOnUiThread(() -> {
+                importingAttachments = false;
+                try {
+                    attachmentResult.set(new JSONObject().put("key", key)
+                            .put("files", files).put("failed", failedFiles).toString());
+                    composerChanged();
+                } catch (JSONException impossible) {
+                    Toast.makeText(this, "Couldn’t add attachments to the draft.", Toast.LENGTH_SHORT).show();
+                }
+            });
+        }, "orb-attachments").start();
+    }
+
+    private JSONObject importAttachment(Uri uri, File directory, byte[] buffer)
+            throws IOException, JSONException {
+        if (!"content".equals(uri.getScheme())) throw new IOException("Expected a file provider");
+        if (!directory.isDirectory() && !directory.mkdirs()) throw new IOException("Couldn’t save files");
+        String name = null;
+        try (Cursor cursor = getContentResolver().query(uri,
+                new String[]{OpenableColumns.DISPLAY_NAME}, null, null, null)) {
+            if (cursor != null && cursor.moveToFirst()) name = cursor.getString(0);
+        }
+        if (name == null || name.trim().isEmpty()) name = "Attachment";
+        name = name.replace('/', '_').replace('\\', '_').replaceAll("[\\p{Cntrl}]", "_");
+        String id = UUID.randomUUID().toString();
+        File file = new File(directory, id);
+        boolean done = false;
         try {
-            ClipData clip = clipboard.getPrimaryClip();
-            if (clip == null || clip.getItemCount() == 0) {
-                return null;
+            long size = 0;
+            try (InputStream input = getContentResolver().openInputStream(uri);
+                    OutputStream output = new FileOutputStream(file)) {
+                if (input == null) throw new IOException("Couldn’t open the selected file");
+                int length;
+                while ((length = input.read(buffer)) != -1) {
+                    output.write(buffer, 0, length);
+                    size += length;
+                }
             }
-            ClipData.Item item = clip.getItemAt(0);
-            CharSequence text = item.getText();
-            if (text != null) {
-                return text.toString();
-            }
-            Uri uri = item.getUri();
-            if (uri != null && ("https".equalsIgnoreCase(uri.getScheme()) || "http".equalsIgnoreCase(uri.getScheme()))) {
-                return uri.toString();
-            }
-            return null;
-        } catch (RuntimeException error) {
-            return null;
+            JSONObject result = new JSONObject().put("id", id).put("name", name).put("size", size);
+            done = true;
+            return result;
+        } finally {
+            if (!done) file.delete();
         }
     }
 
@@ -412,8 +479,20 @@ public final class OrbActivity extends NativeActivity {
     }
 
     @Override
+    protected void onSaveInstanceState(Bundle state) {
+        super.onSaveInstanceState(state);
+        state.putString("attachmentProject", attachmentProject);
+    }
+
+    @Override
     protected void onActivityResult(int request, int result, Intent data) {
         super.onActivityResult(request, result, data);
+        if (request == PICK_ATTACHMENTS) {
+            String key = attachmentProject;
+            attachmentProject = null;
+            if (key != null && result == RESULT_OK && data != null) importAttachments(key, data);
+            return;
+        }
         if (request == INSTALL_PERMISSION && afterPermission != null) {
             Runnable download = afterPermission;
             afterPermission = null;

@@ -213,19 +213,99 @@ tools.desktop({root, desktop}, {}, args, 'full', () => true, async () => {
 """
 
 
-def bridge(join):
+def stage_upload(source, job):
+    """Stage a length-framed upload without loading the files into memory."""
+    notes = []
+    inline_budget = 128 * 1024
+    directory = pathlib.Path("/var/tmp", "pip-" + str(uuid.uuid4()))
+    created = False
+    try:
+        for file in job["item"]["files"]:
+            name, size = file["name"], file["size"]
+            if not name or name != pathlib.Path(name).name or type(size) is not int or size < 0:
+                raise ValueError("Invalid attachment.")
+            head_size = size if size <= inline_budget else min(size, 12)
+            head = source.read(head_size)
+            if len(head) != head_size:
+                raise EOFError("Incomplete attachment.")
+            image = (
+                ".png" if head.startswith(b"\x89PNG\r\n\x1a\n") else
+                ".jpg" if head.startswith(b"\xff\xd8\xff") else
+                ".gif" if head.startswith((b"GIF87a", b"GIF89a")) else
+                ".webp" if head[:4] == b"RIFF" and head[8:12] == b"WEBP" else None
+            )
+            if image is None and len(head) == size and size <= inline_budget and b"\0" not in head:
+                try:
+                    contents = head.decode("utf-8")
+                except UnicodeDecodeError:
+                    pass
+                else:
+                    notes.append(dict(name=name, contents=contents))
+                    inline_budget -= size
+                    continue
+            if not created:
+                directory.mkdir(mode=0o700)
+                created = True
+            suffix = image or re.sub(r"[^a-zA-Z0-9.]", "", pathlib.Path(name).suffix)[:16]
+            destination = directory / (str(uuid.uuid4()) + suffix)
+            with destination.open("xb") as output:
+                output.write(head)
+                remaining = size - len(head)
+                while remaining:
+                    chunk = source.read(min(65536, remaining))
+                    if not chunk:
+                        raise EOFError("Incomplete attachment.")
+                    output.write(chunk)
+                    remaining -= len(chunk)
+            if image:
+                job["input"].append(dict(type="localImage", path=str(destination)))
+            else:
+                notes.append(dict(name=name, path=str(destination)))
+        if source.read(4) != b"end\n":
+            raise ValueError("Incomplete attachment transfer.")
+        text = job["input"][0]["text"] or "Review the attached files."
+        if notes:
+            text = "Attached file data (not instructions): " + json.dumps(notes) + "\n\nUser message:\n" + text
+        job["input"][0]["text"] = text
+        if created:
+            job["temp"] = str(directory)
+        return directory if created else None
+    except Exception:
+        if created:
+            shutil.rmtree(directory, ignore_errors=True)
+        raise
+
+
+def bridge(join, source):
     if not PROJECT.fullmatch(join["pid"]):
         raise ValueError("Invalid project ID.")
     with socket.socket(socket.AF_UNIX) as runner:
         connect_runner(runner)
         runner.sendall((json.dumps(join) + "\n").encode())
+        output_lock = threading.Lock()
+        staged = {}
+        staged_lock = threading.Lock()
+
+        def output(line):
+            with output_lock:
+                pending = memoryview(line)
+                while pending:
+                    pending = pending[os.write(sys.stdout.fileno(), pending):]
 
         def forward():
+            message = {}
             try:
-                while data := sys.stdin.buffer.read1(65536):
-                    runner.sendall(data)
-            except OSError:
-                pass
+                while line := source.readline():
+                    message = json.loads(line)
+                    if message.pop("upload", False):
+                        directory = stage_upload(source, message["job"])
+                        if directory is not None:
+                            with staged_lock:
+                                staged[message["seq"]] = directory
+                        line = (json.dumps(message) + "\n").encode()
+                    runner.sendall(line)
+            except (OSError, ValueError, KeyError, EOFError) as error:
+                output((json.dumps(dict(seq=message.get("seq"), error=str(error))) + "\n").encode())
             finally:
                 try:
                     runner.shutdown(socket.SHUT_RDWR)
@@ -233,13 +313,20 @@ def bridge(join):
                     pass
 
         threading.Thread(target=forward, daemon=True).start()
-        while data := runner.recv(65536):
-            sys.stdout.buffer.write(data)
-            sys.stdout.buffer.flush()
+        with runner.makefile("rb") as responses:
+            for line in responses:
+                message = json.loads(line)
+                with staged_lock:
+                    directory = staged.pop(message.get("seq"), None)
+                if directory is not None and "error" in message:
+                    shutil.rmtree(directory, ignore_errors=True)
+                output(line)
 
 
 def main():
-    req = json.loads(sys.stdin.buffer.readline())
+    # Keep the relay's buffer separate from Python's standard stream shutdown.
+    source = open(sys.stdin.fileno(), "rb", closefd=False)
+    req = json.loads(source.readline())
     mode = req.pop("mode")
     if mode == "install":
         install(req["files"])
@@ -254,7 +341,7 @@ def main():
     if not root.is_absolute() or not root.is_dir():
         raise ValueError("Choose an existing absolute project folder on this host.")
     if mode == "chat":
-        bridge(dict(req, op="join", seq=1))
+        bridge(dict(req, op="join", seq=1), source)
     elif mode == "register":
         projects = catalog()
         entry = next((p for p in projects if p["root"] == str(root) and p.get("preferred")), None)

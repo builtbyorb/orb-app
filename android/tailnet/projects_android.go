@@ -7,7 +7,9 @@ import (
 	"context"
 	"embed"
 	"encoding/json"
+	"fmt"
 	"io"
+	"os"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -25,11 +27,16 @@ var orbCodex embed.FS
 
 type projectStream struct {
 	cancel context.CancelFunc
-	input  chan string
+	input  chan projectMessage
 	output chan []byte
 	// Read is called on the egui thread. Preserve a frame across buffer retries.
 	mu      sync.Mutex
 	pending []byte
+}
+
+type projectMessage struct {
+	line  string
+	paths []string
 }
 
 var projectStreams sync.Map
@@ -72,7 +79,7 @@ func OrbProjectStart(peer, request *C.char) C.ulonglong {
 	} else {
 		ctx, cancel = context.WithTimeout(job.ctx, 42*time.Second)
 	}
-	stream := &projectStream{cancel: cancel, input: make(chan string, 16), output: make(chan []byte, 8)}
+	stream := &projectStream{cancel: cancel, input: make(chan projectMessage, 16), output: make(chan []byte, 8)}
 	id := nextProjectStream.Add(1)
 	projectStreams.Store(id, stream)
 	go runProjectStream(ctx, client, stream, payload)
@@ -88,16 +95,72 @@ func OrbProjectStop(id C.ulonglong) {
 
 //export OrbProjectSend
 func OrbProjectSend(id C.ulonglong, input *C.char) C.int {
+	return queueProjectMessage(id, projectMessage{line: C.GoString(input)})
+}
+
+//export OrbProjectSendFiles
+func OrbProjectSendFiles(id C.ulonglong, input, paths *C.char) C.int {
+	message := projectMessage{line: C.GoString(input)}
+	if json.Unmarshal([]byte(C.GoString(paths)), &message.paths) != nil || len(message.paths) == 0 {
+		return 0
+	}
+	return queueProjectMessage(id, message)
+}
+
+func queueProjectMessage(id C.ulonglong, message projectMessage) C.int {
 	value, ok := projectStreams.Load(uint64(id))
 	if !ok {
 		return 0
 	}
 	select {
-	case value.(*projectStream).input <- C.GoString(input):
+	case value.(*projectStream).input <- message:
 		return 1
 	default:
 		return 0
 	}
+}
+
+func writeProjectMessage(output io.Writer, message projectMessage) error {
+	if len(message.paths) == 0 {
+		_, err := io.WriteString(output, message.line+"\n")
+		return err
+	}
+	var request struct {
+		Job struct {
+			Item struct {
+				Files []struct {
+					Size int64
+				}
+			}
+		}
+	}
+	if err := json.Unmarshal([]byte(message.line), &request); err != nil || len(request.Job.Item.Files) != len(message.paths) {
+		return fmt.Errorf("Invalid attachment metadata")
+	}
+	if _, err := io.WriteString(output, message.line+"\n"); err != nil {
+		return err
+	}
+	for i, path := range message.paths {
+		if err := streamProjectFile(output, path, request.Job.Item.Files[i].Size); err != nil {
+			return err
+		}
+	}
+	_, err := io.WriteString(output, "end\n")
+	return err
+}
+
+func streamProjectFile(output io.Writer, path string, size int64) error {
+	file, err := os.Open(path)
+	if err != nil {
+		return fmt.Errorf("An attachment could not be opened. Remove it and select it again.")
+	}
+	defer file.Close()
+	info, err := file.Stat()
+	if err != nil || !info.Mode().IsRegular() || info.Size() != size {
+		return fmt.Errorf("An attachment changed. Remove it and select it again.")
+	}
+	_, err = io.CopyN(output, file, size)
+	return err
 }
 
 //export OrbProjectRead
@@ -165,6 +228,7 @@ func runProjectStream(ctx context.Context, client *ssh.Client, stream *projectSt
 		fail(err)
 		return
 	}
+	writeError := make(chan error, 1)
 	go func() {
 		defer input.Close()
 		if _, err := io.WriteString(input, request+"\n"); err != nil {
@@ -173,7 +237,9 @@ func runProjectStream(ctx context.Context, client *ssh.Client, stream *projectSt
 		for {
 			select {
 			case message := <-stream.input:
-				if _, err := io.WriteString(input, message+"\n"); err != nil {
+				if err := writeProjectMessage(input, message); err != nil {
+					writeError <- err
+					session.Close()
 					return
 				}
 			case <-ctx.Done():
@@ -190,6 +256,14 @@ func runProjectStream(ctx context.Context, client *ssh.Client, stream *projectSt
 		if !send(append([]byte(nil), reader.Bytes()...)) {
 			return
 		}
+	}
+	select {
+	case err := <-writeError:
+		if ctx.Err() == nil {
+			fail(err)
+		}
+		return
+	default:
 	}
 	if err := reader.Err(); err != nil {
 		fail(err)

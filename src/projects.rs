@@ -23,6 +23,7 @@ unsafe extern "C" {
     fn OrbProjectStart(peer: *const c_char, request: *const c_char) -> u64;
     fn OrbProjectStop(id: u64);
     fn OrbProjectSend(id: u64, request: *const c_char) -> c_int;
+    fn OrbProjectSendFiles(id: u64, request: *const c_char, paths: *const c_char) -> c_int;
     fn OrbProjectRead(id: u64, buffer: *mut c_char, capacity: c_int) -> c_int;
 }
 
@@ -57,6 +58,15 @@ impl Stream {
     fn send(&self, request: &Value) -> bool {
         CString::new(request.to_string())
             .is_ok_and(|cmd| unsafe { OrbProjectSend(self.0, cmd.as_ptr()) == 1 })
+    }
+    fn send_files(&self, request: &Value, files: &[PathBuf]) -> bool {
+        if files.is_empty() {
+            return self.send(request);
+        }
+        let request = CString::new(request.to_string());
+        let files = CString::new(json!(files).to_string());
+        matches!((request, files), (Ok(request), Ok(files))
+            if unsafe { OrbProjectSendFiles(self.0, request.as_ptr(), files.as_ptr()) == 1 })
     }
 }
 
@@ -110,10 +120,33 @@ impl Permission {
 #[serde(default)]
 struct Draft {
     text: String,
+    attachments: Vec<Attachment>,
     model: String,
     effort: String,
     desktop: Option<String>,
     permission: Permission,
+}
+
+#[derive(Clone, Deserialize, Serialize, PartialEq, Eq)]
+struct Attachment {
+    id: String,
+    name: String,
+    size: u64,
+}
+
+impl Attachment {
+    fn path(&self, directory: &std::path::Path) -> Option<PathBuf> {
+        // Only app-created, single-component attachment IDs are valid.
+        (self.id.len() == 36 && self.id.bytes().all(|b| b.is_ascii_hexdigit() || b == b'-'))
+            .then(|| directory.join(&self.id))
+    }
+}
+
+#[derive(Deserialize)]
+struct PickedAttachments {
+    key: String,
+    files: Vec<Attachment>,
+    failed: usize,
 }
 
 #[derive(Default, Deserialize, Serialize)]
@@ -214,10 +247,11 @@ struct Chat {
     error: Option<String>,
     retry_at: Instant,
     seq: u64,
-    pending: Option<(u64, String)>,
-    attempt: Option<(String, bool, String)>,
+    pending: Option<(u64, String, Vec<Attachment>)>,
+    attempt: Option<(String, bool, Vec<Attachment>, String)>,
+    attachment_dir: Option<PathBuf>,
     choosing_model: bool,
-    paste_requested: bool,
+    pick_files: bool,
     viewer_wait: Option<(String, Instant)>,
     inventory_requested: bool,
     jump_to_latest: bool,
@@ -227,7 +261,7 @@ struct Chat {
 }
 
 impl Chat {
-    fn new(selected: Selection) -> Self {
+    fn new(selected: Selection, attachment_dir: Option<PathBuf>) -> Self {
         Self {
             selected,
             stream: None,
@@ -252,8 +286,9 @@ impl Chat {
             seq: 1,
             pending: None,
             attempt: None,
+            attachment_dir,
             choosing_model: false,
-            paste_requested: false,
+            pick_files: false,
             viewer_wait: None,
             inventory_requested: false,
             jump_to_latest: false,
@@ -301,33 +336,70 @@ impl Chat {
         }
     }
 
+    fn remove_local_attachment(&self, file: &Attachment) {
+        if let Some(path) = self
+            .attachment_dir
+            .as_deref()
+            .and_then(|dir| file.path(dir))
+        {
+            let _ = fs::remove_file(path);
+        }
+    }
+
+    fn can_submit(&self, draft: &Draft) -> bool {
+        self.joined
+            && self.pending.is_none()
+            && (!draft.text.trim().is_empty() || !draft.attachments.is_empty())
+    }
+
     fn submit(&mut self, draft: &Draft, steer: bool) {
-        if !self.joined || self.pending.is_some() || draft.text.trim().is_empty() {
+        if !self.can_submit(draft) {
             return;
         }
-        if !self
-            .attempt
-            .as_ref()
-            .is_some_and(|(text, mode, _)| text == &draft.text && mode == &steer)
-        {
+        let files: Option<Vec<PathBuf>> = draft
+            .attachments
+            .iter()
+            .map(|file| {
+                self.attachment_dir
+                    .as_deref()
+                    .and_then(|dir| file.path(dir))
+            })
+            .collect();
+        let Some(files) = files else {
+            self.error =
+                Some("An attachment is unavailable. Remove it and select it again.".into());
+            return;
+        };
+        if !self.attempt.as_ref().is_some_and(|(text, mode, files, _)| {
+            text == &draft.text && *mode == steer && files == &draft.attachments
+        }) {
             let Some(id) = new_id() else {
                 self.error = Some("Couldn’t generate a message ID.".into());
                 return;
             };
-            self.attempt = Some((draft.text.clone(), steer, id));
+            self.attempt = Some((draft.text.clone(), steer, draft.attachments.clone(), id));
         }
-        let id = &self.attempt.as_ref().unwrap().2;
+        let id = &self.attempt.as_ref().unwrap().3;
+        self.seq += 1;
         let request = json!({
-            "op":"submit", "steer":steer, "turn":self.turn,
-            "job":{"item":{"id":id,"text":draft.text,"files":[],"refs":[],
+            "op":"submit", "steer":steer, "turn":self.turn, "seq":self.seq,
+            "upload":!files.is_empty(),
+            "job":{"item":{"id":id,"text":draft.text,"files":draft.attachments,"refs":[],
                     "settings":{"model": nonempty(&draft.model),"effort":nonempty(&draft.effort),
                                 "permission":draft.permission}},
                 "desktop":draft.desktop,
                 "orbDesktop":draft.permission == Permission::Full && draft.desktop.is_some(),
                 "input":[{"type":"text","text":draft.text,"text_elements":[]}]}
         });
-        if let Some(seq) = self.send(request) {
-            self.pending = Some((seq, draft.text.clone()));
+        if self
+            .stream
+            .as_ref()
+            .is_some_and(|stream| stream.send_files(&request, &files))
+        {
+            self.error = None;
+            self.pending = Some((self.seq, draft.text.clone(), draft.attachments.clone()));
+        } else {
+            self.error = Some("Chat connection is busy or reconnecting. Try again.".into());
         }
     }
 
@@ -505,11 +577,17 @@ impl Chat {
                 if self
                     .pending
                     .as_ref()
-                    .is_some_and(|(sent, _)| Some(*sent) == seq)
+                    .is_some_and(|(sent, _, _)| Some(*sent) == seq)
                 {
-                    let (_, text) = self.pending.take().unwrap();
-                    if error.is_none() && draft.text == text {
-                        draft.text.clear();
+                    let (_, text, files) = self.pending.take().unwrap();
+                    if error.is_none() {
+                        if draft.text == text {
+                            draft.text.clear();
+                        }
+                        draft.attachments.retain(|file| !files.contains(file));
+                        for file in &files {
+                            self.remove_local_attachment(file);
+                        }
                     }
                     self.attempt = None;
                 }
@@ -576,19 +654,24 @@ pub(super) struct Projects {
     chat: Option<Chat>,
     folder: Option<(String, String, Option<Stream>)>,
     save_error: bool,
+    attachment_dir: Option<PathBuf>,
     composer: crate::composer_input::NativeComposer,
     composer_rect: Option<(Rect, bool)>,
 }
 
 impl Projects {
     pub fn new(root: Option<PathBuf>) -> Self {
+        let attachment_dir = root.as_ref().map(|root| root.join("chat-attachments"));
         let path = root.map(|root| root.join("projects.json"));
         let saved: Saved = path
             .as_ref()
             .and_then(|path| fs::read(path).ok())
             .and_then(|data| serde_json::from_slice(&data).ok())
             .unwrap_or_default();
-        let chat = saved.active.clone().map(Chat::new);
+        let chat = saved
+            .active
+            .clone()
+            .map(|selection| Chat::new(selection, attachment_dir.clone()));
         Self {
             path,
             saved,
@@ -596,6 +679,7 @@ impl Projects {
             catalog: BTreeMap::new(),
             folder: None,
             save_error: false,
+            attachment_dir,
             composer: crate::composer_input::NativeComposer::default(),
             composer_rect: None,
         }
@@ -603,6 +687,25 @@ impl Projects {
 
     pub fn begin_composer_frame(&mut self, activity: &AndroidApp) {
         self.composer_rect = None;
+        if let Ok(Some(result)) = self.composer.take_attachments(activity)
+            && let Ok(picked) = serde_json::from_str::<PickedAttachments>(&result)
+        {
+            if !picked.files.is_empty() {
+                self.saved
+                    .drafts
+                    .entry(picked.key.clone())
+                    .or_default()
+                    .attachments
+                    .extend(picked.files);
+                self.save();
+            }
+            if picked.failed > 0
+                && let Some(chat) = &mut self.chat
+                && chat.selected.key() == picked.key
+            {
+                chat.error = Some(format!("Couldn’t read {} selected file(s).", picked.failed));
+            }
+        }
         if let Ok(Some((key, text))) = self.composer.take_edit(activity) {
             let draft = self.saved.drafts.entry(key).or_default();
             if draft.text != text {
@@ -618,7 +721,7 @@ impl Projects {
         {
             let key = chat.selected.key();
             let text = &self.saved.drafts[&key].text;
-            let paste = std::mem::take(&mut chat.paste_requested);
+            let pick_files = std::mem::take(&mut chat.pick_files);
             let font_size = egui::TextStyle::Body
                 .resolve(&ctx.style_of(ctx.theme()))
                 .size;
@@ -629,7 +732,7 @@ impl Projects {
                 rect,
                 ctx.pixels_per_point(),
                 font_size,
-                paste,
+                pick_files,
                 covered,
             )
         } else {
@@ -648,7 +751,9 @@ impl Projects {
     }
 
     fn select(&mut self, selected: Option<Selection>) {
-        self.chat = selected.clone().map(Chat::new);
+        self.chat = selected
+            .clone()
+            .map(|selection| Chat::new(selection, self.attachment_dir.clone()));
         self.saved.active = selected;
         self.save();
     }
@@ -662,7 +767,7 @@ impl Projects {
         if let Some(chat) = &mut self.chat {
             let link = ProjectLink::from_host(servers, network, &chat.selected.host);
             let draft = self.saved.drafts.entry(chat.selected.key()).or_default();
-            let before = draft.text.clone();
+            let before = draft.clone();
             chat.poll(draft, link);
             if let Some(result) = chat
                 .image_work
@@ -681,7 +786,7 @@ impl Projects {
                 }
             }
             ctx.request_repaint_after(Duration::from_millis(if chat.running { 55 } else { 300 }));
-            if draft.text != before {
+            if *draft != before {
                 self.save();
             }
         }
@@ -1170,24 +1275,22 @@ fn chat_view(
     let (status, detail, busy) = chat_status(chat);
     let bar = bounds.shrink2(vec2(12.0, 0.0));
     let editor_height =
-        (text_height + 2.0).clamp(27.0, (bounds.height() * 0.32).clamp(27.0, 112.0));
+        (text_height + 14.0).clamp(46.0, (bounds.height() * 0.32).clamp(46.0, 120.0));
     let toolbar_height = 40.0;
     let show_turn_actions = chat.running || !chat.queue.is_empty();
     let bottom = bounds.bottom() - 6.0;
     let gap = ui.spacing().item_spacing.y;
-    let composer_height = editor_height
-        + toolbar_height
-        + 16.0
-        + 2.0 * gap
-        + if show_turn_actions {
-            toolbar_height + gap
-        } else {
-            0.0
-        };
+    let attachments_height = if draft.attachments.is_empty() {
+        0.0
+    } else {
+        30.0 + gap
+    };
+    let actions_height = if show_turn_actions { 28.0 + gap } else { 0.0 };
+    let composer_height = editor_height + toolbar_height + 16.0 + 2.0 * gap + attachments_height;
     let composer_top = (bottom - composer_height).max(bar.top());
     let history = Rect::from_min_max(
         pos2(bar.left(), bar.top() + 4.0),
-        pos2(bar.right(), composer_top - 4.0),
+        pos2(bar.right(), composer_top - actions_height - 4.0),
     );
     let mut preview = None;
     if history.height() > 8.0 {
@@ -1240,7 +1343,15 @@ fn chat_view(
                                             {
                                                 remove = Some(item.id.clone());
                                             }
-                                            ui.add(egui::Label::new(&item.text).truncate());
+                                            let label = if item.text.trim().is_empty() {
+                                                item.files
+                                                    .as_ref()
+                                                    .and_then(|files| files.first())
+                                                    .map_or("", |file| file.name.as_str())
+                                            } else {
+                                                &item.text
+                                            };
+                                            ui.add(egui::Label::new(label).truncate());
                                         });
                                     }
                                 });
@@ -1300,6 +1411,30 @@ fn chat_view(
             chat.image = None;
         }
     }
+    let ready = chat.can_submit(draft);
+    if show_turn_actions {
+        let actions = Rect::from_min_max(
+            pos2(bar.left() + 7.0, composer_top - actions_height),
+            pos2(bar.right(), composer_top - gap),
+        );
+        ui.scope_builder(UiBuilder::new().max_rect(actions), |ui| {
+            ui.horizontal_centered(|ui| {
+                if chat.running {
+                    if ui
+                        .add_enabled(ready && chat.turn.is_some(), Button::new("Steer"))
+                        .clicked()
+                    {
+                        chat.submit(draft, true);
+                    }
+                    if ui.small_button("Stop").clicked() {
+                        chat.send(json!({"op":"stop"}));
+                    }
+                } else if ui.small_button("Resume queue").clicked() {
+                    chat.send(json!({"op":"resume"}));
+                }
+            });
+        });
+    }
     let composer = Rect::from_min_max(pos2(bar.left(), composer_top), pos2(bar.right(), bottom));
     ui.scope_builder(
         UiBuilder::new()
@@ -1307,43 +1442,27 @@ fn chat_view(
             .layout(Layout::top_down(Align::Min)),
         |ui| {
             Frame::new()
-                .fill(Color32::from_rgb(33, 33, 37))
-                .corner_radius(16)
+                .fill(Color32::from_rgb(27, 27, 31))
                 .stroke(Stroke::new(1.0, Color32::from_gray(48)))
                 .inner_margin(8)
                 .show(ui, |ui| {
                     ui.set_width(ui.available_width());
+                    if !draft.attachments.is_empty() {
+                        draft_attachments(ui, chat, draft);
+                    }
                     let (editor, _) = ui.allocate_exact_size(
                         vec2(ui.available_width(), editor_height),
                         egui::Sense::hover(),
                     );
-                    if ui.is_enabled() && chat.image.is_none() {
-                        *composer_rect = Some((editor, false));
-                    }
-                    ui.painter().hline(
-                        editor.x_range(),
-                        editor.bottom() + gap * 0.5,
-                        Stroke::new(1.0, Color32::from_gray(57)),
+                    ui.painter().rect(
+                        editor,
+                        0.0,
+                        Color32::from_rgb(34, 35, 39),
+                        Stroke::new(1.0, Color32::from_gray(55)),
+                        egui::StrokeKind::Inside,
                     );
-                    let ready =
-                        chat.joined && !draft.text.trim().is_empty() && chat.pending.is_none();
-                    if show_turn_actions {
-                        ui.horizontal(|ui| {
-                            ui.set_min_height(toolbar_height);
-                            if chat.running {
-                                if ui
-                                    .add_enabled(ready && chat.turn.is_some(), Button::new("Steer"))
-                                    .clicked()
-                                {
-                                    chat.submit(draft, true);
-                                }
-                                if ui.small_button("Stop").clicked() {
-                                    chat.send(json!({"op":"stop"}));
-                                }
-                            } else if ui.small_button("Resume queue").clicked() {
-                                chat.send(json!({"op":"resume"}));
-                            }
-                        });
+                    if ui.is_enabled() && chat.image.is_none() {
+                        *composer_rect = Some((editor.shrink2(vec2(8.0, 5.0)), false));
                     }
                     ui.horizontal(|ui| {
                         ui.set_min_height(toolbar_height);
@@ -1351,23 +1470,10 @@ fn chat_view(
                         let spacing = ui.spacing().item_spacing.x;
                         let icon_size = (room * 0.14).clamp(30.0, 40.0);
                         let settings_width = (room - icon_size * 3.0 - spacing * 3.0).max(1.0);
-                        let paste =
-                            toolbar_button(ui, icon_size, toolbar_height, "Paste from clipboard");
-                        let stroke = Stroke::new(1.4, ui.style().interact(&paste).fg_stroke.color);
-                        let center = paste.rect.center();
-                        let clipboard =
-                            Rect::from_center_size(center + vec2(0.0, 1.0), vec2(12.0, 14.0));
-                        ui.painter()
-                            .rect_stroke(clipboard, 1.6, stroke, egui::StrokeKind::Inside);
-                        ui.painter().rect(
-                            Rect::from_center_size(center - vec2(0.0, 6.0), vec2(6.0, 4.0)),
-                            1.5,
-                            Color32::from_rgb(33, 33, 37),
-                            stroke,
-                            egui::StrokeKind::Inside,
-                        );
-                        if paste.clicked() {
-                            chat.paste_requested = true;
+                        let attach = toolbar_button(ui, icon_size, toolbar_height, "Attach files");
+                        paint_paperclip(ui, &attach);
+                        if attach.clicked() {
+                            chat.pick_files = true;
                         }
 
                         let permission_label =
@@ -1465,6 +1571,69 @@ fn chat_view(
                 });
         },
     );
+}
+
+fn draft_attachments(ui: &mut Ui, chat: &Chat, draft: &mut Draft) {
+    let mut remove = None;
+    egui::ScrollArea::horizontal()
+        .id_salt("draft-attachments")
+        .max_height(30.0)
+        .show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.set_min_height(30.0);
+                for (index, file) in draft.attachments.iter().enumerate() {
+                    Frame::new()
+                        .fill(Color32::from_gray(40))
+                        .inner_margin(egui::Margin::symmetric(5, 1))
+                        .show(ui, |ui| {
+                            ui.add(egui::Label::new(&file.name).truncate());
+                            if ui
+                                .add_enabled(chat.pending.is_none(), Button::new("×").small())
+                                .on_hover_text(format!("Remove {}", file.name))
+                                .clicked()
+                            {
+                                remove = Some(index);
+                            }
+                        });
+                }
+            });
+        });
+    if let Some(index) = remove {
+        chat.remove_local_attachment(&draft.attachments.remove(index));
+    }
+}
+
+fn paint_paperclip(ui: &Ui, button: &egui::Response) {
+    let stroke = Stroke::new(1.55, ui.style().interact(button).fg_stroke.color);
+    let center = button.rect.center();
+    let point = |x: f32, y: f32| center + vec2(x, y);
+    // The three rounded bends keep the clip legible at toolbar size.
+    let points = [
+        (-2.9, 1.5),
+        (2.7, -4.1),
+        (3.8, -4.5),
+        (4.9, -4.0),
+        (5.4, -2.9),
+        (5.0, -1.6),
+        (-2.0, 5.4),
+        (-4.0, 6.4),
+        (-6.0, 5.8),
+        (-7.2, 4.2),
+        (-7.2, 2.2),
+        (-6.1, 0.4),
+        (0.8, -6.5),
+        (2.9, -7.3),
+        (5.1, -7.0),
+        (6.9, -5.6),
+        (7.7, -3.4),
+        (7.4, -1.2),
+        (6.2, 0.8),
+        (0.0, 7.0),
+    ];
+    ui.painter().add(egui::Shape::line(
+        points.into_iter().map(|(x, y)| point(x, y)).collect(),
+        stroke,
+    ));
 }
 
 fn chat_status(chat: &Chat) -> (&'static str, &'static str, bool) {
@@ -1908,6 +2077,11 @@ fn message_row(ui: &mut Ui, row: &mut Message, markdown: &mut egui_commonmark::C
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         copy_button(ui, "Copy message", &row.text);
                     });
+                    return;
+                }
+                if row.text.is_empty() && row.files.as_ref().is_some_and(|files| !files.is_empty())
+                {
+                    ui.colored_label(color, "Attached files");
                     return;
                 }
                 ui.add(

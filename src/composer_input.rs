@@ -77,6 +77,28 @@ impl NativeComposer {
         Ok(edit)
     }
 
+    pub fn take_attachments(&self, activity: &AndroidApp) -> jni::errors::Result<Option<String>> {
+        let vm = unsafe { jni::JavaVM::from_raw(activity.vm_as_ptr().cast()) };
+        let raw = activity.activity_as_ptr() as jni::sys::jobject;
+        vm.attach_current_thread(|env| {
+            let activity = unsafe { env.as_cast_raw::<JObject>(&raw)? };
+            let value = env
+                .call_method(
+                    activity,
+                    jni_str!("takeOrbAttachments"),
+                    jni_sig!("()Ljava/lang/String;"),
+                    &[],
+                )?
+                .l()?;
+            if value.is_null() {
+                return Ok(None);
+            }
+            env.cast_local::<JString>(value)?
+                .try_to_string(env)
+                .map(Some)
+        })
+    }
+
     pub fn text_height(&self, key: &str, pixels_per_point: f32) -> f32 {
         if self.shown.as_ref().is_some_and(|(shown, _)| shown == key) {
             self.text_height as f32 / pixels_per_point
@@ -93,7 +115,7 @@ impl NativeComposer {
         rect: Rect,
         scale: f32,
         font_size: f32,
-        paste: bool,
+        pick_files: bool,
         covered: bool,
     ) -> jni::errors::Result<()> {
         let px = |value: f32| (value * scale).round() as i32;
@@ -109,7 +131,7 @@ impl NativeComposer {
             .as_ref()
             .is_none_or(|(id, old)| id != key || *old != bounds);
         let update = geometry || self.text != text || self.covered != covered;
-        if !update && !paste {
+        if !update && !pick_files {
             return Ok(());
         }
         let vm = unsafe { jni::JavaVM::from_raw(activity.vm_as_ptr().cast()) };
@@ -138,10 +160,10 @@ impl NativeComposer {
                 )?
                 .v()?;
             }
-            if paste {
+            if pick_files {
                 env.call_method(
                     activity,
-                    jni_str!("pasteOrbComposer"),
+                    jni_str!("pickOrbAttachments"),
                     jni_sig!("(Ljava/lang/String;)V"),
                     &[(&key).into()],
                 )?
