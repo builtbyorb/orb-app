@@ -634,58 +634,65 @@ impl Orb {
         }
 
         let row = Rect::from_min_size(
-            pos2(drawer.left() + 16.0, safe.top() + 12.0),
-            vec2(width - 32.0, 44.0),
+            pos2(drawer.left() + 14.0, safe.top() + 12.0),
+            vec2(width - 28.0, 44.0),
         );
         let collapse = Rect::from_min_size(row.right_top() - vec2(44.0, 0.0), vec2(44.0, 44.0));
-        let search = Rect::from_min_max(row.min, pos2(collapse.left() - 9.0, row.bottom()));
-        let accent = SIDEBAR_ACCENT;
+        let search = Rect::from_min_max(row.min, collapse.left_bottom());
         let focused = ui.memory(|memory| memory.has_focus(search_id));
+        let outline = Color32::from_rgb(65, 63, 70);
         ui.painter().rect(
-            search,
-            10.0,
-            Color32::from_gray(24),
-            Stroke::new(
-                1.0,
-                if focused {
-                    accent
-                } else {
-                    Color32::from_gray(71)
-                },
-            ),
+            row,
+            0,
+            Color32::from_rgb(20, 20, 24),
+            Stroke::new(1.0, if focused { SIDEBAR_ACCENT } else { outline }),
             StrokeKind::Inside,
         );
-        let lens = search.left_center() + vec2(19.0, -2.0);
-        ui.painter()
-            .circle_stroke(lens, 5.0, Stroke::new(1.7, accent));
-        ui.painter().line_segment(
-            [lens + vec2(3.5, 3.5), lens + vec2(7.0, 7.0)],
-            Stroke::new(1.7, accent),
+        let close = ui.interact(
+            collapse,
+            ui.scope_id().with("sidebar-close"),
+            Sense::click(),
         );
+        close.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, "Close sidebar"));
+        if close.hovered() || close.has_focus() || close.is_pointer_button_down_on() {
+            ui.painter()
+                .rect_filled(collapse.shrink(1.0), 0, Color32::from_rgb(47, 38, 35));
+        }
+        ui.painter()
+            .vline(collapse.left(), row.y_range(), Stroke::new(1.0, outline));
+        paint_navigation_icon(
+            ui.painter(),
+            collapse.center(),
+            NavigationIcon::Back,
+            SIDEBAR_ACCENT,
+        );
+
+        let lens = search.left_center() + vec2(17.0, -1.5);
+        let lens_stroke = Stroke::new(1.7, SIDEBAR_ACCENT);
+        ui.painter().circle_stroke(lens, 5.0, lens_stroke);
+        ui.painter()
+            .line_segment([lens + vec2(3.5, 3.5), lens + vec2(7.0, 7.0)], lens_stroke);
         ui.scope(|ui| {
             ui.visuals_mut().weak_text_color = Some(SIDEBAR_MUTED);
+            let text =
+                Rect::from_min_max(search.min + vec2(34.0, 0.0), search.max - vec2(8.0, 0.0));
             ui.put(
-                Rect::from_min_max(search.min + vec2(34.0, 0.0), search.max - vec2(9.0, 0.0)),
+                text,
                 TextEdit::singleline(&mut self.search)
                     .id(search_id)
                     .hint_text("Search…")
+                    .desired_width(text.width())
                     .frame(Frame::NONE)
                     .align(Align2::LEFT_CENTER),
             );
         });
-        if navigation_button(
-            ui,
-            collapse,
-            NavigationIcon::Back,
-            "Close sidebar",
-            self.sidebar_open,
-        ) {
+        if close.clicked() {
             ui.memory_mut(|memory| memory.surrender_focus(search_id));
             self.sidebar_open = false;
         }
 
         let home_row =
-            Rect::from_min_size(row.left_bottom() + vec2(0.0, 8.0), vec2(row.width(), 44.0));
+            Rect::from_min_size(row.left_bottom() + vec2(0.0, 10.0), vec2(row.width(), 44.0));
         let projects_row = Rect::from_min_size(home_row.left_bottom(), home_row.size());
         let server_row = Rect::from_min_size(projects_row.left_bottom(), home_row.size());
         let desktop_row = Rect::from_min_size(server_row.left_bottom(), home_row.size());
@@ -739,9 +746,7 @@ impl Orb {
         };
         let clicked = ui
             .scope_builder(button_ui, |ui| {
-                ui.add(
-                    Button::new(egui::RichText::new(label).color(SIDEBAR_TEXT)).corner_radius(9.0),
-                )
+                ui.add(Button::new(egui::RichText::new(label).color(SIDEBAR_TEXT)).corner_radius(0))
             })
             .inner
             .clicked();
@@ -766,7 +771,10 @@ impl Orb {
             }
             _ => {}
         }
-        ui.colored_label(SIDEBAR_MUTED, format!("v{VERSION}"));
+        ui.horizontal(|ui| {
+            ui.add_space(10.0);
+            ui.colored_label(SIDEBAR_MUTED, format!("v{VERSION}"));
+        });
         ui.add_space(4.0);
         ui.separator();
         if ui.available_height() >= 44.0 {
@@ -786,20 +794,30 @@ fn sidebar_item(ui: &mut Ui, label: &str, selected: bool) -> bool {
     let active = selected || response.hovered() || response.has_focus() || pressed;
     if active {
         let fill = if pressed {
-            Color32::from_rgb(59, 43, 38)
+            Color32::from_rgb(60, 45, 40)
+        } else if selected {
+            Color32::from_rgb(48, 40, 37)
         } else {
-            Color32::from_rgb(40, 37, 46)
+            Color32::from_rgb(35, 34, 40)
         };
-        ui.painter().rect_filled(row, 8.0, fill);
+        ui.painter().rect_filled(row, 0, fill);
     }
-    let tint = if active { SIDEBAR_ACCENT } else { SIDEBAR_TEXT };
-    let center = row.left_center() + vec2(14.0, 0.0);
+    if selected {
+        let indicator = Rect::from_min_size(row.min, vec2(2.0, row.height()));
+        ui.painter().rect_filled(indicator, 0, SIDEBAR_ACCENT);
+    }
+    let tint = if selected {
+        SIDEBAR_ACCENT
+    } else {
+        SIDEBAR_TEXT
+    };
+    let center = row.left_center() + vec2(20.0, 0.0);
     let stroke = Stroke::new(1.5, tint);
     if label == "Server" {
         for y in [-5.0, 5.0] {
             let tray = Rect::from_center_size(center + vec2(0.0, y), vec2(19.0, 8.0));
             ui.painter()
-                .rect_stroke(tray, 2.0, stroke, StrokeKind::Inside);
+                .rect_stroke(tray, 0, stroke, StrokeKind::Inside);
             ui.painter()
                 .circle_filled(tray.right_center() - vec2(4.0, 0.0), 1.1, tint);
         }
@@ -809,11 +827,11 @@ fn sidebar_item(ui: &mut Ui, label: &str, selected: bool) -> bool {
         ui.painter().add(egui::Shape::closed_line(
             vec![
                 center + vec2(-9.0, -6.0),
-                center + vec2(-2.0, -6.0),
-                center + vec2(1.0, -3.0),
+                center + vec2(-3.0, -6.0),
+                center + vec2(0.0, -3.0),
                 center + vec2(9.0, -3.0),
-                center + vec2(9.0, 7.0),
-                center + vec2(-9.0, 7.0),
+                center + vec2(9.0, 6.0),
+                center + vec2(-9.0, 6.0),
             ],
             stroke,
         ));
@@ -840,7 +858,7 @@ fn sidebar_item(ui: &mut Ui, label: &str, selected: bool) -> bool {
         ui.painter().circle_stroke(center, 3.0, stroke);
     }
     ui.painter().text(
-        row.left_center() + vec2(36.0, 0.0),
+        row.left_center() + vec2(40.0, 0.0),
         Align2::LEFT_CENTER,
         label,
         egui::FontId::proportional(15.0),
