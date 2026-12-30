@@ -329,6 +329,21 @@ struct Media {
     worker: bool,
 }
 
+impl Media {
+    fn archived_image(&self) -> bool {
+        self.worker
+            && self
+                .mime
+                .as_deref()
+                .is_some_and(|mime| mime.starts_with("image/"))
+    }
+}
+
+struct ImageTransfer {
+    id: String,
+    result: std::sync::mpsc::Receiver<Result<egui::ColorImage, String>>,
+}
+
 #[derive(Deserialize)]
 struct Model {
     id: String,
@@ -467,11 +482,11 @@ struct Chat {
     inventory_requested: bool,
     jump_to_latest: bool,
     image: Option<(String, egui::TextureHandle)>,
+    archived_images: HashMap<String, Result<egui::TextureHandle, String>>,
+    image_transfer: Option<ImageTransfer>,
     thumbnails: HashMap<String, Option<egui::TextureHandle>>,
     suggestion: PromptSuggestion,
     commands: commands::Commands,
-    image_request: Option<(u64, String)>,
-    image_work: Option<std::sync::mpsc::Receiver<Result<(String, egui::ColorImage), String>>>,
 }
 
 impl Chat {
@@ -509,11 +524,11 @@ impl Chat {
             inventory_requested: false,
             jump_to_latest: false,
             image: None,
+            archived_images: HashMap::new(),
+            image_transfer: None,
             thumbnails: HashMap::new(),
             suggestion: PromptSuggestion::default(),
             commands: commands::Commands::default(),
-            image_request: None,
-            image_work: None,
         }
     }
 
@@ -669,16 +684,43 @@ impl Chat {
         self.last_join_frame = None;
         self.replay_started = false;
         self.inventory_requested = false;
-        self.image_request = None;
     }
 
-    fn preview(&mut self, id: String, name: String) {
-        if self.image_request.is_none()
-            && self.image_work.is_none()
-            && let Some(seq) = self.send(json!({"op":"media", "id":id}))
-        {
-            self.image_request = Some((seq, name));
+    fn request_image(&mut self, ctx: &egui::Context, id: String) {
+        let host = self.selected.host.clone();
+        let request = json!({"mode":"chat_media","pid":self.selected.project.pid,"id":id});
+        let ctx = ctx.clone();
+        let (tx, result) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(load_chat_image(&host, request));
+            ctx.request_repaint();
+        });
+        self.image_transfer = Some(ImageTransfer { id, result });
+    }
+
+    fn poll_image(&mut self, ctx: &egui::Context) {
+        let Some(transfer) = &self.image_transfer else {
+            return;
+        };
+        let result = match transfer.result.try_recv() {
+            Ok(result) => result,
+            Err(std::sync::mpsc::TryRecvError::Empty) => return,
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                Err("Image preview was interrupted.".into())
+            }
+        };
+        let transfer = self.image_transfer.take().unwrap();
+        let result = result.map(|image| {
+            ctx.load_texture(
+                format!("chat image {}", transfer.id),
+                image,
+                egui::TextureOptions::LINEAR,
+            )
+        });
+        if self.archived_images.len() >= 16 && !self.archived_images.contains_key(&transfer.id) {
+            self.archived_images.clear();
         }
+        self.archived_images.insert(transfer.id, result);
     }
 
     fn poll(&mut self, draft: &mut Draft, link: ProjectLink) {
@@ -883,20 +925,6 @@ impl Chat {
             _ => {
                 let seq = event["seq"].as_u64();
                 let error = event["error"].as_str();
-                if self
-                    .image_request
-                    .as_ref()
-                    .is_some_and(|(id, _)| Some(*id) == seq)
-                {
-                    let (_, title) = self.image_request.take().unwrap();
-                    if let Value::String(encoded) = event["result"].clone() {
-                        let (tx, rx) = std::sync::mpsc::channel();
-                        self.image_work = Some(rx);
-                        std::thread::spawn(move || {
-                            let _ = tx.send(decode_image(&encoded).map(|image| (title, image)));
-                        });
-                    }
-                }
                 if seq == Some(1) && error.is_none() {
                     self.joined = true;
                     self.connection_error = None;
@@ -1216,22 +1244,7 @@ impl Projects {
             );
             chat.poll_usage();
             chat.poll_suggestion(draft);
-            if let Some(result) = chat
-                .image_work
-                .as_ref()
-                .and_then(|work| work.try_recv().ok())
-            {
-                chat.image_work = None;
-                match result {
-                    Ok((title, image)) => {
-                        chat.image = Some((
-                            title,
-                            ctx.load_texture("chat preview", image, egui::TextureOptions::LINEAR),
-                        ));
-                    }
-                    Err(error) => chat.error = Some(error),
-                }
-            }
+            chat.poll_image(ctx);
             ctx.request_repaint_after(Duration::from_millis(if chat.running { 55 } else { 300 }));
             if (draft.text.len(), draft.attachments.len()) != before
                 || std::mem::take(&mut chat.commands.draft_changed)
@@ -2967,8 +2980,8 @@ fn chat_view(
             },
         );
     }
-    if let Some((id, name)) = preview {
-        chat.preview(id, name);
+    if let Some(id) = preview {
+        chat.request_image(ui.ctx(), id);
     }
     if let Some((title, texture)) = &chat.image {
         let mut open = true;
@@ -3522,7 +3535,7 @@ fn render_visible_messages(
     chat: &mut Chat,
     viewport: Rect,
     origin: f32,
-    preview: &mut Option<(String, String)>,
+    preview: &mut Option<String>,
 ) {
     let overscan = viewport.height().min(240.0);
     let top = origin + viewport.top() - overscan;
@@ -3551,22 +3564,20 @@ fn render_visible_messages(
         ui.push_id(egui::Id::unique(&row.id), |ui| {
             message_row(ui, row, &mut chat.markdown);
             for file in row.files.iter().flatten() {
-                if let Some(thumbnail) = &file.thumbnail {
-                    attachment_thumbnail(ui, &mut chat.thumbnails, &file.id, thumbnail, 112.0);
-                }
-                if file.worker
-                    && file
-                        .mime
-                        .as_deref()
-                        .is_some_and(|mime| mime.starts_with("image/"))
-                {
-                    if ui
-                        .add_enabled(chat.joined, Button::new(&file.name).wrap())
-                        .clicked()
-                    {
-                        *preview = Some((file.id.clone(), file.name.clone()));
-                    }
+                if file.archived_image() {
+                    render_chat_image(
+                        ui,
+                        file,
+                        &chat.archived_images,
+                        chat.image_transfer.as_ref(),
+                        chat.joined,
+                        &mut chat.image,
+                        preview,
+                    );
                 } else {
+                    if let Some(thumbnail) = &file.thumbnail {
+                        attachment_thumbnail(ui, &mut chat.thumbnails, &file.id, thumbnail, 112.0);
+                    }
                     ui.weak(&file.name);
                 }
             }
@@ -3575,6 +3586,67 @@ fn render_visible_messages(
     }
     if skipped > 0.0 {
         ui.add_space(skipped);
+    }
+}
+
+fn render_chat_image(
+    ui: &mut Ui,
+    file: &Media,
+    images: &HashMap<String, Result<egui::TextureHandle, String>>,
+    transfer: Option<&ImageTransfer>,
+    connected: bool,
+    viewer: &mut Option<(String, egui::TextureHandle)>,
+    request: &mut Option<String>,
+) {
+    let size = vec2(ui.available_width().min(320.0), 166.0);
+    let Some(available) = images.get(&file.id) else {
+        let (rect, _) = ui.allocate_exact_size(size, egui::Sense::hover());
+        if ui.is_rect_visible(rect) {
+            let text = if connected {
+                "Loading image…"
+            } else {
+                "Image loads when connected"
+            };
+            ui.painter().rect_filled(rect, 4.0, Color32::from_gray(34));
+            ui.painter().text(
+                rect.center(),
+                egui::Align2::CENTER_CENTER,
+                text,
+                egui::FontId::proportional(13.0),
+                ui.visuals().weak_text_color(),
+            );
+            if connected && transfer.is_none() && request.is_none() {
+                *request = Some(file.id.clone());
+            }
+        }
+        return;
+    };
+    match available {
+        Ok(texture) => {
+            let (rect, response) = ui.allocate_exact_size(size, egui::Sense::click());
+            if ui.is_rect_visible(rect) {
+                let original = texture.resolution_vec2();
+                let scale = (size.x / original.x).min(size.y / original.y);
+                ui.painter().image(
+                    texture.id(),
+                    Rect::from_min_size(rect.min, original * scale),
+                    Rect::from_min_max(egui::Pos2::ZERO, pos2(1.0, 1.0)),
+                    Color32::WHITE,
+                );
+            }
+            if response.on_hover_text(&file.name).clicked() {
+                *viewer = Some((file.name.clone(), texture.clone()));
+            }
+        }
+        Err(error) => {
+            ui.weak(error);
+            if ui
+                .add_enabled(connected && transfer.is_none(), Button::new("Retry image"))
+                .clicked()
+            {
+                *request = Some(file.id.clone());
+            }
+        }
     }
 }
 
@@ -4283,8 +4355,25 @@ fn copy_row(ui: &mut Ui, row: &Message) {
     }
 }
 
-fn decode_image(encoded: &str) -> Result<egui::ColorImage, String> {
-    decode_image_limited(encoded, 8192, 128 * 1024 * 1024, 1440)
+fn load_chat_image(host: &str, request: Value) -> Result<egui::ColorImage, String> {
+    let unavailable = || "Couldn’t load the image from the server.".to_owned();
+    let mut stream = Stream::open(host, request).ok_or_else(unavailable)?;
+    let deadline = Instant::now() + Duration::from_secs(43);
+    while Instant::now() < deadline {
+        match stream.read() {
+            Ok(Some(event)) => {
+                let encoded = event["image"].as_str().ok_or_else(|| {
+                    event["error"]
+                        .as_str()
+                        .map_or_else(unavailable, str::to_owned)
+                })?;
+                return decode_image_limited(encoded, 8192, 128 * 1024 * 1024, 768);
+            }
+            Ok(None) => std::thread::sleep(Duration::from_millis(30)),
+            Err(()) => return Err(unavailable()),
+        }
+    }
+    Err("Image preview timed out.".into())
 }
 
 fn decode_image_limited(

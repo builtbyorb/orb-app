@@ -1,5 +1,6 @@
 """Orb's SSH transport for the installed Pip runner protocol."""
-from contextlib import closing
+from contextlib import ExitStack, closing
+import base64
 import json
 import errno
 import os
@@ -8,6 +9,7 @@ import re
 import shutil
 import socket
 import sqlite3
+import stat
 import subprocess
 import sys
 import threading
@@ -50,6 +52,30 @@ def connect_runner(runner):
                 if time.monotonic() >= deadline:
                     raise RuntimeError("Orb Codex started but its socket is unavailable.")
                 time.sleep(0.1)
+
+
+def chat_media(pid, media_id):
+    if not PROJECT.fullmatch(pid) or not PROJECT.fullmatch(media_id):
+        raise ValueError("Invalid image reference.")
+    limit = 32 * 1024 * 1024
+    directory = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+    with ExitStack() as stack:
+        archive = os.open(RUNNER / "media", directory)
+        stack.callback(os.close, archive)
+        project = os.open(pid, directory, dir_fd=archive)
+        stack.callback(os.close, project)
+        image = stack.enter_context(os.fdopen(os.open(
+            media_id, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=project
+        ), "rb"))
+        details = os.fstat(image.fileno())
+        if not stat.S_ISREG(details.st_mode):
+            raise ValueError("This image is unavailable on the server.")
+        if details.st_size > limit:
+            raise ValueError("This image is too large to preview.")
+        data = image.read(limit + 1)
+    if len(data) > limit:
+        raise ValueError("This image is too large to preview.")
+    return dict(image=base64.b64encode(data).decode("ascii"))
 
 
 def install(files):
@@ -568,6 +594,12 @@ def main():
         return
     if mode == "completed_turns":
         emit(completed_turns(req["turns"]))
+        return
+    if mode == "chat_media":
+        try:
+            emit(chat_media(req["pid"], req["id"]))
+        except OSError:
+            emit(dict(error="This image is unavailable on the server."))
         return
     root = pathlib.Path(req["root"])
     if not root.is_absolute() or not root.is_dir():
