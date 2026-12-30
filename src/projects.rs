@@ -1,5 +1,9 @@
 mod commands;
+#[cfg(target_os = "linux")]
+mod linux_input;
 
+#[cfg(target_os = "android")]
+use crate::OrbPlatform;
 use crate::{
     NavigationIcon, SIDEBAR_ACCENT, desktops, navigation_button, navigation_button_with_radius,
     paint_navigation_icon, save_json,
@@ -18,9 +22,8 @@ use std::{
     path::{Path, PathBuf},
     time::{Duration, Instant},
 };
-use winit::platform::android::activity::AndroidApp;
 
-#[link(name = "orbts")]
+#[cfg_attr(target_os = "android", link(name = "orbts"))]
 unsafe extern "C" {
     fn OrbProjectStart(peer: *const c_char, request: *const c_char) -> u64;
     fn OrbProjectStop(id: u64);
@@ -147,6 +150,7 @@ impl Attachment {
     }
 }
 
+#[cfg(target_os = "android")]
 #[derive(Deserialize)]
 struct PickedAttachments {
     key: String,
@@ -1029,7 +1033,10 @@ pub(super) struct Projects {
     query: String,
     save_error: bool,
     attachment_dir: Option<PathBuf>,
+    #[cfg(target_os = "android")]
     composer: crate::composer_input::NativeComposer,
+    #[cfg(target_os = "linux")]
+    picker: linux_input::Picker,
     composer_rect: Option<(Rect, bool)>,
 }
 
@@ -1055,12 +1062,16 @@ impl Projects {
             query: String::new(),
             save_error: false,
             attachment_dir,
+            #[cfg(target_os = "android")]
             composer: crate::composer_input::NativeComposer::default(),
+            #[cfg(target_os = "linux")]
+            picker: linux_input::Picker::default(),
             composer_rect: None,
         }
     }
 
-    pub fn begin_composer_frame(&mut self, activity: &AndroidApp) {
+    #[cfg(target_os = "android")]
+    pub fn begin_composer_frame(&mut self, activity: &OrbPlatform) {
         self.composer_rect = None;
         while let Ok(Some(result)) = self.composer.take_attachments(activity) {
             let Ok(picked) = serde_json::from_str::<PickedAttachments>(&result) else {
@@ -1111,7 +1122,8 @@ impl Projects {
         }
     }
 
-    pub fn finish_composer_frame(&mut self, ctx: &egui::Context, activity: &AndroidApp) {
+    #[cfg(target_os = "android")]
+    pub fn finish_composer_frame(&mut self, ctx: &egui::Context, activity: &OrbPlatform) {
         let result = if let Some((rect, covered)) = self.composer_rect
             && let Some(chat) = &mut self.chat
         {
@@ -1144,6 +1156,41 @@ impl Projects {
         };
         if let Err(error) = result {
             eprintln!("Orb couldn’t update the Android composer: {error}");
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    pub fn begin_linux_frame(&mut self, ctx: &egui::Context) {
+        self.composer_rect = None;
+        if let Some((key, result)) = self.picker.poll() {
+            match result {
+                Ok(Some(attachment)) => {
+                    self.saved
+                        .drafts
+                        .entry(key)
+                        .or_default()
+                        .attachments
+                        .push(attachment);
+                    self.save();
+                }
+                Ok(None) => {}
+                Err(error) => {
+                    if let Some(chat) = &mut self.chat
+                        && chat.selected.key() == key
+                    {
+                        chat.error = Some(error);
+                    }
+                }
+            }
+        }
+        if let Some(chat) = &mut self.chat
+            && std::mem::take(&mut chat.pick_files)
+        {
+            if let Some(directory) = self.attachment_dir.clone() {
+                self.picker.start(ctx, chat.selected.key(), directory);
+            } else {
+                chat.error = Some("Orb’s attachment storage is unavailable.".into());
+            }
         }
     }
 
@@ -1325,8 +1372,20 @@ impl Projects {
         if let Some(chat) = &mut self.chat {
             let online = hosts.iter().any(|(id, _)| id == &chat.selected.host);
             let key = chat.selected.key();
+            #[cfg(target_os = "android")]
             let text_height = self.composer.text_height(&key, ui.ctx().pixels_per_point());
             let draft = self.saved.drafts.entry(key).or_default();
+            #[cfg(target_os = "linux")]
+            let text_height = ui
+                .painter()
+                .layout(
+                    draft.text.clone(),
+                    egui::TextStyle::Body.resolve(ui.style()),
+                    Color32::WHITE,
+                    (safe.width() - 64.0).max(1.0),
+                )
+                .size()
+                .y;
             let before = (
                 draft.model.clone(),
                 draft.effort.clone(),
@@ -3042,13 +3101,26 @@ fn chat_view(
                         Stroke::new(1.0, Color32::from_gray(55)),
                         egui::StrokeKind::Inside,
                     );
+                    #[cfg(target_os = "android")]
                     if ui.is_enabled() && chat.image.is_none() {
                         *composer_rect = Some((editor.shrink2(vec2(8.0, 5.0)), false));
                     }
+                    #[cfg(target_os = "linux")]
+                    ui.add_enabled_ui(chat.image.is_none() && !chat.commands.goal_modal, |ui| {
+                        linux_input::editor(ui, editor, chat, draft);
+                    });
                     if show_suggestion {
                         ui.horizontal(|ui| {
                             ui.set_min_height(24.0);
-                            ui.label(RichText::new("Space to accept").small().weak());
+                            ui.label(
+                                RichText::new(if cfg!(target_os = "linux") {
+                                    "Tab to accept"
+                                } else {
+                                    "Space to accept"
+                                })
+                                .small()
+                                .weak(),
+                            );
                             if ui
                                 .add_sized([28.0, 24.0], Button::new("×").frame(false))
                                 .on_hover_text("Dismiss suggestion · Esc")

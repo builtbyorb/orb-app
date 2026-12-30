@@ -1,6 +1,8 @@
-use eframe::egui::{
-    self, Align, Button, Color32, Frame, Layout, Margin, RichText, Stroke, Ui, vec2,
-};
+use crate::OrbPlatform;
+use eframe::egui::{self, Align, Button, Color32, Layout, RichText, Ui, vec2};
+#[cfg(target_os = "android")]
+use eframe::egui::{Frame, Margin, Stroke};
+#[cfg(target_os = "android")]
 use jni::{jni_sig, jni_str, objects::JObject};
 use serde::Deserialize;
 use std::{
@@ -9,9 +11,8 @@ use std::{
     path::PathBuf,
     time::Duration,
 };
-use winit::platform::android::activity::AndroidApp;
 
-#[link(name = "orbts")]
+#[cfg_attr(target_os = "android", link(name = "orbts"))]
 unsafe extern "C" {
     fn OrbStart(root: *const c_char) -> c_int;
     fn OrbStop();
@@ -58,6 +59,11 @@ impl State {
     }
 }
 
+#[cfg(target_os = "android")]
+const NODE_NAME: &str = "orb-android";
+#[cfg(target_os = "linux")]
+const NODE_NAME: &str = "orb-linux";
+
 #[derive(Default)]
 pub(super) struct Tailnet {
     root: Option<PathBuf>,
@@ -71,7 +77,7 @@ pub(super) struct Tailnet {
 }
 
 impl Tailnet {
-    pub fn new(activity: &AndroidApp) -> Self {
+    pub fn new(activity: &OrbPlatform) -> Self {
         let root = activity.internal_data_path();
         let enabled = root
             .as_ref()
@@ -143,7 +149,7 @@ impl Tailnet {
         self.forgetting = self.disconnect();
     }
 
-    pub fn poll(&mut self, ctx: &egui::Context, activity: &AndroidApp, settings_open: bool) {
+    pub fn poll(&mut self, ctx: &egui::Context, activity: &OrbPlatform, settings_open: bool) {
         if !settings_open && !self.open_login && !self.forgetting {
             return;
         }
@@ -199,13 +205,19 @@ impl Tailnet {
     }
 
     pub fn show(&mut self, ui: &mut Ui) {
+        #[cfg(target_os = "android")]
         let accent = Color32::from_rgb(255, 193, 142);
-        Frame::NONE
+        #[cfg(target_os = "android")]
+        let frame = Frame::NONE
             .fill(Color32::from_rgb(22, 22, 27))
             .stroke(Stroke::new(1.0, Color32::from_gray(49)))
             .corner_radius(12.0)
-            .inner_margin(Margin::same(16))
-            .show(ui, |ui| {
+            .inner_margin(Margin::same(16));
+        #[cfg(target_os = "linux")]
+        let frame = crate::linux::settings::panel();
+        frame.show(ui, |ui| {
+            #[cfg(target_os = "android")]
+            {
                 let state = &self.status.state;
                 let status_color = if *state == State::Connected {
                     Color32::from_rgb(135, 212, 164)
@@ -238,9 +250,11 @@ impl Tailnet {
 
                 ui.add_space(6.0);
                 let description = match state {
-                    State::Connected => format!("orb-android · {}", self.status.ip),
+                    State::Connected => format!("{NODE_NAME} · {}", self.status.ip),
                     State::Offline => "Orb will reconnect when your network returns.".into(),
-                    State::Approval => "Approve orb-android in the Tailscale admin console.".into(),
+                    State::Approval => {
+                        format!("Approve {NODE_NAME} in the Tailscale admin console.")
+                    }
                     _ => "Connect Orb to your devices.".into(),
                 };
                 ui.weak(description);
@@ -249,46 +263,48 @@ impl Tailnet {
                 }
                 ui.add_space(10.0);
 
-                let label = match state {
-                    State::Login => "Sign in to Tailscale",
-                    State::Error => "Retry connection",
-                    State::Disconnected => "Connect to Tailscale",
-                    State::Stopping => "Disconnecting…",
-                    _ => "Disconnect",
-                };
-                let button = Button::new(RichText::new(label).color(accent).strong())
-                    .min_size(vec2(ui.available_width(), 44.0))
-                    .corner_radius(9.0);
-                if ui
-                    .add_enabled(*state != State::Stopping && !self.forgetting, button)
-                    .clicked()
-                {
-                    match state {
-                        State::Login => {
-                            self.open_login = true;
-                            self.request_sent = false;
-                            self.error = None;
-                        }
-                        State::Disconnected | State::Error => self.connect(),
-                        _ => {
-                            self.disconnect();
-                        }
-                    }
+                self.connection_action(ui);
+            }
+            #[cfg(target_os = "linux")]
+            {
+                ui.set_min_width(ui.available_width());
+                if ui.available_width() >= 480.0 {
+                    ui.horizontal(|ui| {
+                        self.linux_details(ui);
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            self.connection_action(ui)
+                        });
+                    });
+                } else {
+                    self.linux_details(ui);
+                    ui.add_space(8.0);
+                    self.connection_action(ui);
                 }
-                if self.enabled
-                    && matches!(self.status.state, State::Login | State::Error)
-                    && ui.small_button("Disconnect").clicked()
-                {
-                    self.disconnect();
-                }
-                let saved = self
-                    .root
-                    .as_ref()
-                    .is_some_and(|root| root.join("tailnet/tailscaled.state").is_file());
-                if saved && !self.forgetting && ui.small_button("Forget device").clicked() {
-                    self.confirm_forget = true;
-                }
-            });
+            }
+            #[cfg(target_os = "linux")]
+            if self.status.state == State::Login
+                && self
+                    .status
+                    .login
+                    .starts_with("https://login.tailscale.com/")
+                && ui.small_button("Copy sign-in link").clicked()
+            {
+                ui.ctx().copy_text(self.status.login.clone());
+            }
+            if self.enabled
+                && matches!(self.status.state, State::Login | State::Error)
+                && ui.small_button("Disconnect").clicked()
+            {
+                self.disconnect();
+            }
+            let saved = self
+                .root
+                .as_ref()
+                .is_some_and(|root| root.join("tailnet/tailscaled.state").is_file());
+            if saved && !self.forgetting && ui.small_button("Forget device").clicked() {
+                self.confirm_forget = true;
+            }
+        });
         if self.confirm_forget {
             let modal = egui::Modal::new(egui::Id::unique("forget-tailnet")).show(ui.ctx(), |ui| {
                 ui.set_max_width(260.0);
@@ -312,9 +328,90 @@ impl Tailnet {
             }
         }
     }
+    #[cfg(target_os = "linux")]
+    fn linux_details(&self, ui: &mut Ui) {
+        ui.vertical(|ui| {
+            ui.horizontal(|ui| {
+                let (icon, _) = ui.allocate_exact_size(vec2(20.0, 20.0), egui::Sense::hover());
+                for row in -1..=1 {
+                    for column in -1..=1 {
+                        ui.painter().circle_filled(
+                            icon.center() + vec2(column as f32 * 5.0, row as f32 * 5.0),
+                            1.5,
+                            crate::SIDEBAR_TEXT,
+                        );
+                    }
+                }
+                ui.label(RichText::new("Tailscale").size(22.0).strong());
+            });
+            ui.label("Dedicated Orb device");
+            ui.horizontal_wrapped(|ui| {
+                let status_color = if self.connected() {
+                    Color32::from_rgb(135, 212, 164)
+                } else {
+                    crate::SIDEBAR_MUTED
+                };
+                ui.colored_label(status_color, self.status.state.label());
+                ui.separator();
+                ui.label(NODE_NAME);
+                if self.connected() {
+                    ui.monospace(&self.status.ip);
+                }
+            });
+            if self.status.state == State::Approval {
+                ui.label(format!(
+                    "Approve {NODE_NAME} in the Tailscale admin console."
+                ));
+            }
+            if let Some(error) = self.error {
+                ui.colored_label(crate::SIDEBAR_ACCENT, error);
+            }
+        });
+    }
+
+    fn connection_action(&mut self, ui: &mut Ui) {
+        let state = self.status.state;
+        let label = match state {
+            State::Login => "Sign in to Tailscale",
+            State::Error => "Retry connection",
+            State::Disconnected => "Connect to Tailscale",
+            State::Stopping => "Disconnecting…",
+            _ => "Disconnect",
+        };
+        #[cfg(target_os = "android")]
+        let button = Button::new(RichText::new(label).color(crate::SIDEBAR_ACCENT).strong())
+            .min_size(vec2(ui.available_width(), 44.0))
+            .corner_radius(9.0);
+        #[cfg(target_os = "linux")]
+        let button = Button::new(
+            RichText::new(label)
+                .color(Color32::from_rgb(31, 23, 19))
+                .strong(),
+        )
+        .fill(crate::SIDEBAR_ACCENT)
+        .min_size(vec2(164.0_f32.min(ui.available_width()), 38.0))
+        .corner_radius(9.0);
+        if ui
+            .add_enabled(state != State::Stopping && !self.forgetting, button)
+            .clicked()
+        {
+            match state {
+                State::Login => {
+                    self.open_login = true;
+                    self.request_sent = false;
+                    self.error = None;
+                }
+                State::Disconnected | State::Error => self.connect(),
+                _ => {
+                    self.disconnect();
+                }
+            }
+        }
+    }
 }
 
-fn open_login(activity: &AndroidApp, url: &str) -> jni::errors::Result<bool> {
+#[cfg(target_os = "android")]
+fn open_login(activity: &OrbPlatform, url: &str) -> jni::errors::Result<bool> {
     // The running NativeActivity owns the borrowed VM and activity references.
     let vm = unsafe { jni::JavaVM::from_raw(activity.vm_as_ptr().cast()) };
     let raw = activity.activity_as_ptr() as jni::sys::jobject;
@@ -329,4 +426,13 @@ fn open_login(activity: &AndroidApp, url: &str) -> jni::errors::Result<bool> {
         )?
         .z()
     })
+}
+
+#[cfg(target_os = "linux")]
+fn open_login(_: &OrbPlatform, url: &str) -> io::Result<bool> {
+    let mut browser = std::process::Command::new("xdg-open").arg(url).spawn()?;
+    std::thread::spawn(move || {
+        let _ = browser.wait();
+    });
+    Ok(true)
 }

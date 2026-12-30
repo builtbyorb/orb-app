@@ -11,14 +11,13 @@ use std::{
     path::{Path, PathBuf},
     time::{Duration, Instant},
 };
-use winit::platform::android::activity::AndroidApp;
 use zeroize::Zeroizing;
 
 const ACCENT: Color32 = Color32::from_rgb(255, 193, 142);
 const CONNECTED: Color32 = Color32::from_rgb(121, 205, 152);
 const MUTED: Color32 = Color32::from_rgb(173, 169, 179);
 
-#[link(name = "orbts")]
+#[cfg_attr(target_os = "android", link(name = "orbts"))]
 unsafe extern "C" {
     fn OrbPeers(buffer: *mut c_char, length: c_int) -> c_int;
     fn OrbSSHStart(
@@ -155,8 +154,7 @@ pub(super) struct Servers {
 }
 
 impl Servers {
-    pub(super) fn new(activity: &AndroidApp) -> Self {
-        let root = activity.internal_data_path();
+    pub(super) fn new(root: Option<PathBuf>) -> Self {
         let (profiles, feedback) = match root.as_ref().map(|root| load_profiles(root)) {
             Some(Ok(profiles)) => (profiles, None),
             Some(Err(_)) => (
@@ -174,6 +172,11 @@ impl Servers {
             .and_then(|path| fs::read(path).ok())
             .and_then(|bytes| serde_json::from_slice(&bytes).ok())
             .unwrap_or_default();
+        let filter = if cfg!(target_os = "linux") && profiles.is_empty() {
+            ServerFilter::All
+        } else {
+            ServerFilter::default()
+        };
         Self {
             screen: Screen::List,
             root,
@@ -185,7 +188,7 @@ impl Servers {
             retry_after: BTreeMap::new(),
             feedback,
             query: String::new(),
-            filter: ServerFilter::default(),
+            filter,
         }
     }
 
@@ -861,7 +864,7 @@ fn known_peers() -> Vec<Peer> {
     peer_snapshot().unwrap_or_default()
 }
 
-fn peer_snapshot() -> Option<Vec<Peer>> {
+pub(super) fn peer_snapshot() -> Option<Vec<Peer>> {
     native_json::<Option<Vec<Peer>>>(|buf, size| unsafe { OrbPeers(buf, size) }).flatten()
 }
 

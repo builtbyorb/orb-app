@@ -1,41 +1,57 @@
-#![cfg(target_os = "android")]
+#![cfg(any(target_os = "android", target_os = "linux"))]
 
+#[cfg(target_os = "android")]
 mod composer_input;
 mod desktops;
 mod home;
+#[cfg(target_os = "linux")]
+mod linux;
 mod projects;
 mod servers;
 mod ssh_identity;
 mod ssh_key_card;
 mod tailnet;
 
+#[cfg(target_os = "android")]
+use eframe::egui::Button;
 use eframe::egui::{
-    self, Align, Align2, Button, Color32, Frame, Id, Key, Layout, Modifiers, Rect, Sense, Stroke,
+    self, Align, Align2, Color32, Frame, Id, Key, Layout, Modifiers, Rect, Sense, Stroke,
     StrokeKind, TextEdit, Ui, UiBuilder, pos2, vec2,
 };
+#[cfg(target_os = "android")]
 use jni::{
     jni_sig, jni_str,
     objects::{JObject, JString},
 };
+#[cfg(target_os = "linux")]
+use linux::Platform as OrbPlatform;
+#[cfg(target_os = "linux")]
+pub use linux::{check_tailnet, run_linux};
+#[cfg(target_os = "android")]
 use semver::Version;
 use serde::{Deserialize, Serialize};
 use std::{
     fs,
-    io::{self, Read, Write},
+    io::{self, Write},
     path::{Path, PathBuf},
-    sync::mpsc,
-    time::Duration,
 };
-use winit::platform::android::activity::AndroidApp;
+#[cfg(target_os = "android")]
+use std::{io::Read, sync::mpsc, time::Duration};
+#[cfg(target_os = "android")]
+use winit::platform::android::activity::AndroidApp as OrbPlatform;
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
+#[cfg(target_os = "android")]
 const RELEASES_API: &str = "https://api.github.com/repos/builtbyorb/orb-app/releases/latest";
+#[cfg(target_os = "android")]
 const DOWNLOAD_BASE: &str = "https://github.com/builtbyorb/orb-app/releases/download";
+#[cfg(target_os = "android")]
 const APK: &str = "Orb-android-arm64.apk";
 const SIDEBAR_ACCENT: Color32 = Color32::from_rgb(255, 193, 142);
 const SIDEBAR_TEXT: Color32 = Color32::from_rgb(231, 228, 232);
 const SIDEBAR_MUTED: Color32 = Color32::from_rgb(160, 156, 167);
 
+#[cfg(target_os = "android")]
 fn install_android_fonts(ctx: &egui::Context) {
     use egui::epaint::text::{FontInsert, FontPriority, InsertFontFamily};
     for name in [
@@ -108,12 +124,14 @@ fn install_copy_icon(ctx: &egui::Context) {
 }
 
 #[derive(Deserialize)]
+#[cfg(target_os = "android")]
 struct Release {
     tag_name: String,
     assets: Vec<Asset>,
 }
 
 #[derive(Deserialize)]
+#[cfg(target_os = "android")]
 struct Asset {
     name: String,
     browser_download_url: String,
@@ -121,6 +139,7 @@ struct Asset {
     size: i64,
 }
 
+#[cfg(target_os = "android")]
 enum Update {
     Idle,
     Checking(mpsc::Receiver<Update>),
@@ -134,6 +153,7 @@ enum Update {
     Failed(String),
 }
 
+#[cfg(target_os = "android")]
 fn check_update() -> Update {
     let agent = ureq::AgentBuilder::new()
         .timeout(Duration::from_secs(12))
@@ -219,8 +239,11 @@ fn save_json(path: &Path, data: &impl Serialize) -> io::Result<()> {
 }
 
 struct Orb {
-    activity: AndroidApp,
+    activity: OrbPlatform,
+    #[cfg(target_os = "android")]
     update: Update,
+    #[cfg(target_os = "linux")]
+    linux_settings: linux::settings::Settings,
     sidebar_open: bool,
     page: Page,
     page_path: Option<PathBuf>,
@@ -253,6 +276,7 @@ impl Orb {
         }
     }
 
+    #[cfg(target_os = "android")]
     fn copy_to_android(&self, text: &str) -> jni::errors::Result<bool> {
         let vm = unsafe { jni::JavaVM::from_raw(self.activity.vm_as_ptr().cast()) };
         let raw = self.activity.activity_as_ptr() as jni::sys::jobject;
@@ -269,6 +293,7 @@ impl Orb {
         })
     }
 
+    #[cfg(target_os = "android")]
     fn open_android_link(&self, url: &str) -> jni::errors::Result<()> {
         let vm = unsafe { jni::JavaVM::from_raw(self.activity.vm_as_ptr().cast()) };
         let raw = self.activity.activity_as_ptr() as jni::sys::jobject;
@@ -285,6 +310,7 @@ impl Orb {
         })
     }
 
+    #[cfg(target_os = "android")]
     fn start_update(&self, url: &str, sha256: &str, size: i64) -> jni::errors::Result<()> {
         // AndroidApp owns these borrowed JNI references while Orb is running.
         let vm = unsafe { jni::JavaVM::from_raw(self.activity.vm_as_ptr().cast()) };
@@ -303,6 +329,7 @@ impl Orb {
         })
     }
 
+    #[cfg(target_os = "android")]
     fn installer_status(&self) -> jni::errors::Result<String> {
         let vm = unsafe { jni::JavaVM::from_raw(self.activity.vm_as_ptr().cast()) };
         let raw = self.activity.activity_as_ptr() as jni::sys::jobject;
@@ -321,6 +348,7 @@ impl Orb {
         })
     }
 
+    #[cfg(target_os = "android")]
     fn system_bar_insets(&self) -> jni::errors::Result<(f32, f32)> {
         // AndroidApp keeps the VM and this activity reference alive.
         let vm = unsafe { jni::JavaVM::from_raw(self.activity.vm_as_ptr().cast()) };
@@ -334,6 +362,7 @@ impl Orb {
         })
     }
 
+    #[cfg(target_os = "android")]
     fn visible_window_bottom(&self) -> jni::errors::Result<f32> {
         let vm = unsafe { jni::JavaVM::from_raw(self.activity.vm_as_ptr().cast()) };
         let raw = self.activity.activity_as_ptr() as jni::sys::jobject;
@@ -482,6 +511,11 @@ impl Orb {
             Page::Desktops => "Desktops",
             _ => "Settings",
         };
+        #[cfg(target_os = "linux")]
+        if self.page == Page::Settings {
+            self.linux_settings_page(ui, safe);
+            return;
+        }
         let header = Rect::from_min_max(
             pos2(screen.left(), safe.top()),
             pos2(screen.right(), safe.top() + 54.0),
@@ -593,8 +627,11 @@ impl Orb {
                             return;
                         }
                         self.tailnet.show(ui);
-                        ui.add_space(12.0);
-                        self.background_connection_settings(ui);
+                        #[cfg(target_os = "android")]
+                        {
+                            ui.add_space(12.0);
+                            self.background_connection_settings(ui);
+                        }
                         ui.add_space(12.0);
                         self.ssh_key.show(ui, &self.activity);
                     });
@@ -602,6 +639,71 @@ impl Orb {
         );
     }
 
+    #[cfg(target_os = "linux")]
+    fn linux_settings_page(&mut self, ui: &mut Ui, bounds: Rect) {
+        use linux::settings::{BACKGROUND, BORDER};
+
+        ui.painter().rect_filled(bounds, 0.0, BACKGROUND);
+        let header = Rect::from_min_size(bounds.min, vec2(bounds.width(), 54.0));
+        ui.painter()
+            .hline(header.x_range(), header.bottom(), Stroke::new(1.0, BORDER));
+        ui.painter().text(
+            header.center(),
+            Align2::CENTER_CENTER,
+            "Settings",
+            egui::FontId::proportional(18.0),
+            SIDEBAR_TEXT,
+        );
+
+        let menu = Rect::from_center_size(header.left_center() + vec2(30.0, 0.0), vec2(40.0, 40.0));
+        let toggle = ui.interact(menu, ui.scope_id().with("settings-sidebar"), Sense::click());
+        let label = if self.sidebar_open {
+            "Close sidebar"
+        } else {
+            "Open sidebar"
+        };
+        toggle.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, label));
+        if toggle.hovered() || toggle.has_focus() {
+            ui.painter().rect_filled(menu, 8.0, linux::settings::CARD);
+        }
+        paint_navigation_icon(
+            ui.painter(),
+            menu.center(),
+            NavigationIcon::Menu,
+            SIDEBAR_TEXT,
+        );
+        if toggle.clicked() {
+            self.sidebar_open = !self.sidebar_open;
+        }
+
+        let inset = if bounds.width() < 550.0 { 14.0 } else { 22.0 };
+        let body = Rect::from_min_max(
+            pos2(bounds.left() + inset, header.bottom() + inset),
+            bounds.max - vec2(inset, inset),
+        );
+        ui.scope_builder(
+            UiBuilder::new()
+                .max_rect(body)
+                .layout(Layout::top_down(Align::Min)),
+            |ui| {
+                ui.set_clip_rect(ui.clip_rect().intersect(body));
+                egui::ScrollArea::vertical()
+                    .id_salt("linux-settings")
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        self.tailnet.show(ui);
+                        ui.add_space(12.0);
+                        self.linux_settings.appearance(ui);
+                        ui.add_space(12.0);
+                        self.ssh_key.show(ui, &self.activity);
+                        ui.add_space(12.0);
+                        linux::settings::about(ui);
+                    });
+            },
+        );
+    }
+
+    #[cfg(target_os = "android")]
     fn background_connection_settings(&self, ui: &mut Ui) {
         let vm = unsafe { jni::JavaVM::from_raw(self.activity.vm_as_ptr().cast()) };
         let raw = self.activity.activity_as_ptr() as jni::sys::jobject;
@@ -712,9 +814,10 @@ impl Orb {
     }
 
     fn sidebar(&mut self, ui: &mut Ui, screen: Rect, safe: Rect, progress: f32) {
-        let width = (screen.width() * 0.77).min(360.0);
+        let width = sidebar_width(screen);
         let left = screen.left() - width * (1.0 - progress);
         let drawer = Rect::from_min_max(pos2(left, safe.top()), pos2(left + width, safe.bottom()));
+        #[cfg(target_os = "android")]
         ui.painter().rect_filled(
             safe,
             0.0,
@@ -729,17 +832,12 @@ impl Orb {
             Stroke::new(1.0, Color32::from_rgb(49, 47, 55)),
         );
 
-        let outside = Rect::from_min_max(pos2(drawer.right(), safe.top()), safe.right_bottom());
         let search_id = ui.scope_id().with("sidebar-search");
         let back = ui.input_mut(|input| {
             input.consume_key(Modifiers::NONE, Key::Escape)
                 || input.consume_key(Modifiers::NONE, Key::BrowserBack)
         });
-        if back
-            || ui
-                .interact(outside, ui.scope_id().with("sidebar-scrim"), Sense::click())
-                .clicked()
-        {
+        if back || self.sidebar_scrim_clicked(ui, drawer, safe) {
             self.sidebar_open = false;
             ui.memory_mut(|memory| memory.surrender_focus(search_id));
         }
@@ -748,58 +846,80 @@ impl Orb {
             pos2(drawer.left() + 14.0, safe.top() + 12.0),
             vec2(width - 28.0, 44.0),
         );
-        let collapse = Rect::from_min_size(row.right_top() - vec2(44.0, 0.0), vec2(44.0, 44.0));
-        let search = Rect::from_min_max(row.min, collapse.left_bottom());
-        let focused = ui.memory(|memory| memory.has_focus(search_id));
-        let outline = Color32::from_rgb(65, 63, 70);
-        ui.painter().rect(
-            row,
-            0,
-            Color32::from_rgb(20, 20, 24),
-            Stroke::new(1.0, if focused { SIDEBAR_ACCENT } else { outline }),
-            StrokeKind::Inside,
-        );
-        let close = ui.interact(
-            collapse,
-            ui.scope_id().with("sidebar-close"),
-            Sense::click(),
-        );
-        close.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, "Close sidebar"));
-        if close.hovered() || close.has_focus() || close.is_pointer_button_down_on() {
+        if cfg!(target_os = "linux") && self.page == Page::Settings {
+            let mark = row.left_center() + vec2(21.0, 0.0);
             ui.painter()
-                .rect_filled(collapse.shrink(1.0), 0, Color32::from_rgb(47, 38, 35));
-        }
-        ui.painter()
-            .vline(collapse.left(), row.y_range(), Stroke::new(1.0, outline));
-        paint_navigation_icon(
-            ui.painter(),
-            collapse.center(),
-            NavigationIcon::Back,
-            SIDEBAR_ACCENT,
-        );
-
-        let lens = search.left_center() + vec2(17.0, -1.5);
-        let lens_stroke = Stroke::new(1.7, SIDEBAR_ACCENT);
-        ui.painter().circle_stroke(lens, 5.0, lens_stroke);
-        ui.painter()
-            .line_segment([lens + vec2(3.5, 3.5), lens + vec2(7.0, 7.0)], lens_stroke);
-        ui.scope(|ui| {
-            ui.visuals_mut().weak_text_color = Some(SIDEBAR_MUTED);
-            let text =
-                Rect::from_min_max(search.min + vec2(34.0, 0.0), search.max - vec2(8.0, 0.0));
-            ui.put(
-                text,
-                TextEdit::singleline(&mut self.search)
-                    .id(search_id)
-                    .hint_text("Search…")
-                    .desired_width(text.width())
-                    .frame(Frame::NONE)
-                    .align(Align2::LEFT_CENTER),
+                .circle_stroke(mark, 10.0, Stroke::new(1.5, SIDEBAR_TEXT));
+            ui.painter()
+                .circle_filled(mark + vec2(8.0, -7.0), 3.5, SIDEBAR_ACCENT);
+            ui.painter().text(
+                row.left_center() + vec2(42.0, 0.0),
+                Align2::LEFT_CENTER,
+                "Orb",
+                egui::FontId::proportional(23.0),
+                SIDEBAR_TEXT,
             );
-        });
-        if close.clicked() {
-            ui.memory_mut(|memory| memory.surrender_focus(search_id));
-            self.sidebar_open = false;
+            ui.painter().hline(
+                row.x_range(),
+                row.bottom() + 3.0,
+                Stroke::new(1.0, Color32::from_gray(49)),
+            );
+        } else {
+            let collapse = Rect::from_min_size(row.right_top() - vec2(44.0, 0.0), vec2(44.0, 44.0));
+            let search = Rect::from_min_max(row.min, collapse.left_bottom());
+            let focused = ui.memory(|memory| memory.has_focus(search_id));
+            let outline = Color32::from_rgb(65, 63, 70);
+            ui.painter().rect(
+                row,
+                0,
+                Color32::from_rgb(20, 20, 24),
+                Stroke::new(1.0, if focused { SIDEBAR_ACCENT } else { outline }),
+                StrokeKind::Inside,
+            );
+            let close = ui.interact(
+                collapse,
+                ui.scope_id().with("sidebar-close"),
+                Sense::click(),
+            );
+            close.widget_info(|| {
+                egui::WidgetInfo::labeled(egui::Role::Button, true, "Close sidebar")
+            });
+            if close.hovered() || close.has_focus() || close.is_pointer_button_down_on() {
+                ui.painter()
+                    .rect_filled(collapse.shrink(1.0), 0, Color32::from_rgb(47, 38, 35));
+            }
+            ui.painter()
+                .vline(collapse.left(), row.y_range(), Stroke::new(1.0, outline));
+            paint_navigation_icon(
+                ui.painter(),
+                collapse.center(),
+                NavigationIcon::Back,
+                SIDEBAR_ACCENT,
+            );
+
+            let lens = search.left_center() + vec2(17.0, -1.5);
+            let lens_stroke = Stroke::new(1.7, SIDEBAR_ACCENT);
+            ui.painter().circle_stroke(lens, 5.0, lens_stroke);
+            ui.painter()
+                .line_segment([lens + vec2(3.5, 3.5), lens + vec2(7.0, 7.0)], lens_stroke);
+            ui.scope(|ui| {
+                ui.visuals_mut().weak_text_color = Some(SIDEBAR_MUTED);
+                let text =
+                    Rect::from_min_max(search.min + vec2(34.0, 0.0), search.max - vec2(8.0, 0.0));
+                ui.put(
+                    text,
+                    TextEdit::singleline(&mut self.search)
+                        .id(search_id)
+                        .hint_text("Search…")
+                        .desired_width(text.width())
+                        .frame(Frame::NONE)
+                        .align(Align2::LEFT_CENTER),
+                );
+            });
+            if close.clicked() {
+                ui.memory_mut(|memory| memory.surrender_focus(search_id));
+                self.sidebar_open = false;
+            }
         }
 
         let home_row =
@@ -807,11 +927,15 @@ impl Orb {
         let projects_row = Rect::from_min_size(home_row.left_bottom(), home_row.size());
         let server_row = Rect::from_min_size(projects_row.left_bottom(), home_row.size());
         let desktop_row = Rect::from_min_size(server_row.left_bottom(), home_row.size());
+        #[cfg(target_os = "linux")]
+        let settings_row = Rect::from_min_size(desktop_row.left_bottom(), home_row.size());
         for (item, label, page) in [
             (home_row, "Home", Page::Home),
             (projects_row, "Projects", Page::Projects),
             (server_row, "Server", Page::Server),
             (desktop_row, "Desktops", Page::Desktops),
+            #[cfg(target_os = "linux")]
+            (settings_row, "Settings", Page::Settings),
         ] {
             if ui
                 .scope_builder(UiBuilder::new().max_rect(item), |ui| {
@@ -820,12 +944,18 @@ impl Orb {
                 .inner
             {
                 ui.memory_mut(|memory| memory.surrender_focus(search_id));
-                self.sidebar_open = false;
+                if cfg!(target_os = "android") {
+                    self.sidebar_open = false;
+                }
                 self.page = page;
             }
         }
+        #[cfg(target_os = "android")]
+        let footer_top = desktop_row.bottom() + 8.0;
+        #[cfg(target_os = "linux")]
+        let footer_top = settings_row.bottom() + 8.0;
         let footer = Rect::from_min_max(
-            pos2(row.left(), desktop_row.bottom() + 8.0),
+            pos2(row.left(), footer_top),
             pos2(row.right(), safe.bottom() - 16.0),
         );
         if footer.height() < 92.0 {
@@ -839,6 +969,21 @@ impl Orb {
         );
     }
 
+    fn sidebar_scrim_clicked(&self, ui: &mut Ui, drawer: Rect, safe: Rect) -> bool {
+        if cfg!(target_os = "linux") {
+            return false;
+        }
+        let outside = Rect::from_min_max(pos2(drawer.right(), safe.top()), safe.right_bottom());
+        ui.interact(outside, ui.scope_id().with("sidebar-scrim"), Sense::click())
+            .clicked()
+    }
+
+    #[cfg(target_os = "linux")]
+    fn sidebar_footer(&mut self, ui: &mut Ui, _: Id) {
+        ui.label(egui::RichText::new(format!("v{VERSION}")).color(SIDEBAR_MUTED));
+    }
+
+    #[cfg(target_os = "android")]
     fn sidebar_footer(&mut self, ui: &mut Ui, search_id: Id) {
         let (label, enabled) = match &self.update {
             Update::Checking(_) => ("Checking…", false),
@@ -898,6 +1043,7 @@ impl Orb {
     }
 }
 
+#[cfg(target_os = "android")]
 fn background_setting_label(ui: &mut Ui, width: f32, title: &str, detail: &str) {
     ui.vertical(|ui| {
         ui.set_width(width);
@@ -909,6 +1055,7 @@ fn background_setting_label(ui: &mut Ui, width: f32, title: &str, detail: &str) 
     });
 }
 
+#[cfg(target_os = "android")]
 fn background_setting_icon(ui: &mut Ui, bell: bool) {
     let (rect, _) = ui.allocate_exact_size(vec2(20.0, 20.0), Sense::hover());
     let center = rect.center();
@@ -950,6 +1097,14 @@ fn background_setting_icon(ui: &mut Ui, bell: bool) {
         }
         ui.painter()
             .line_segment([center + vec2(-2.5, 2.5), center + vec2(2.5, -2.5)], stroke);
+    }
+}
+
+fn sidebar_width(screen: Rect) -> f32 {
+    if cfg!(target_os = "linux") {
+        (screen.width() * 0.26).clamp(205.0, 250.0)
+    } else {
+        (screen.width() * 0.77).min(360.0)
     }
 }
 
@@ -1035,42 +1190,54 @@ fn sidebar_item(ui: &mut Ui, label: &str, selected: bool) -> bool {
 
 impl eframe::App for Orb {
     fn ui(&mut self, ui: &mut egui::Ui, _: &mut eframe::Frame) {
-        if let Update::Checking(reply) = &self.update {
-            match reply.try_recv() {
-                Ok(result) => self.update = result,
-                Err(mpsc::TryRecvError::Empty) => {}
-                Err(mpsc::TryRecvError::Disconnected) => {
-                    self.update = Update::Failed("Update check interrupted. Try again.".into());
+        #[cfg(target_os = "android")]
+        {
+            if let Update::Checking(reply) = &self.update {
+                match reply.try_recv() {
+                    Ok(result) => self.update = result,
+                    Err(mpsc::TryRecvError::Empty) => {}
+                    Err(mpsc::TryRecvError::Disconnected) => {
+                        self.update = Update::Failed("Update check interrupted. Try again.".into());
+                    }
                 }
             }
-        }
 
-        if let Update::Available { url, sha256, size } = &self.update {
-            self.update = if self.start_update(url, sha256, *size).is_ok() {
-                Update::Installing("Preparing update…".into())
-            } else {
-                Update::Failed("Couldn’t start the Android updater.".into())
-            };
+            if let Update::Available { url, sha256, size } = &self.update {
+                self.update = if self.start_update(url, sha256, *size).is_ok() {
+                    Update::Installing("Preparing update…".into())
+                } else {
+                    Update::Failed("Couldn’t start the Android updater.".into())
+                };
+            }
+            if matches!(self.update, Update::Installing(_)) {
+                self.update = match self.installer_status() {
+                    Ok(status) if status == "done" => Update::Current,
+                    Ok(status) if status.starts_with("busy:") => {
+                        ui.ctx().request_repaint_after(Duration::from_millis(250));
+                        Update::Installing(status[5..].into())
+                    }
+                    Ok(status) if status.starts_with("error:") => {
+                        Update::Failed(status[6..].into())
+                    }
+                    _ => Update::Failed("Update interrupted. Try again.".into()),
+                };
+            }
         }
-        if matches!(self.update, Update::Installing(_)) {
-            self.update = match self.installer_status() {
-                Ok(status) if status == "done" => Update::Current,
-                Ok(status) if status.starts_with("busy:") => {
-                    ui.ctx().request_repaint_after(Duration::from_millis(250));
-                    Update::Installing(status[5..].into())
-                }
-                Ok(status) if status.starts_with("error:") => Update::Failed(status[6..].into()),
-                _ => Update::Failed("Update interrupted. Try again.".into()),
-            };
-        }
-
         self.tailnet.poll(
             ui.ctx(),
             &self.activity,
-            self.page != Page::Home || self.servers.has_connections(),
+            cfg!(target_os = "linux") || self.page != Page::Home || self.servers.has_connections(),
         );
         self.servers.tick(ui.ctx(), self.tailnet.connected());
+        #[cfg(target_os = "android")]
         self.projects.begin_composer_frame(&self.activity);
+        #[cfg(target_os = "linux")]
+        {
+            self.projects.begin_linux_frame(ui.ctx());
+            if ui.input_mut(|input| input.consume_key(Modifiers::CTRL, Key::B)) {
+                self.sidebar_open = !self.sidebar_open;
+            }
+        }
         self.projects
             .poll(ui.ctx(), &self.servers, *self.tailnet.state());
 
@@ -1078,55 +1245,70 @@ impl eframe::App for Orb {
             .frame(Frame::central_panel(ui.style()).inner_margin(0))
             .show(ui, |ui| {
                 let screen = ui.max_rect();
-                let content = self.activity.content_rect();
-                let scale = ui.ctx().pixels_per_point();
-                let (bar_top, bar_bottom) = self.system_bar_insets().unwrap_or_default();
-                let top = (bar_top.max(content.top as f32) / scale).max(24.0);
-                let content_bottom = if content.bottom > content.top {
-                    screen.height() - content.bottom as f32 / scale
-                } else {
-                    0.0
+                #[cfg(target_os = "android")]
+                let safe = {
+                    let content = self.activity.content_rect();
+                    let scale = ui.ctx().pixels_per_point();
+                    let (bar_top, bar_bottom) = self.system_bar_insets().unwrap_or_default();
+                    let top = (bar_top.max(content.top as f32) / scale).max(24.0);
+                    let content_bottom = if content.bottom > content.top {
+                        screen.height() - content.bottom as f32 / scale
+                    } else {
+                        0.0
+                    };
+                    let keyboard_bottom = self
+                        .visible_window_bottom()
+                        .ok()
+                        .filter(|bottom| *bottom > 0.0)
+                        .map_or(0.0, |visible| screen.height() - visible / scale);
+                    let bottom = content_bottom
+                        .max(keyboard_bottom)
+                        .max(bar_bottom / scale)
+                        .max(24.0);
+                    Rect::from_min_max(
+                        pos2(screen.left(), screen.top() + top),
+                        pos2(screen.right(), screen.bottom() - bottom),
+                    )
                 };
-                let keyboard_bottom = self
-                    .visible_window_bottom()
-                    .ok()
-                    .filter(|bottom| *bottom > 0.0)
-                    .map_or(0.0, |visible| screen.height() - visible / scale);
-                let bottom = content_bottom
-                    .max(keyboard_bottom)
-                    .max(bar_bottom / scale)
-                    .max(24.0);
-                let safe = Rect::from_min_max(
-                    pos2(screen.left(), screen.top() + top),
-                    pos2(screen.right(), screen.bottom() - bottom),
-                );
+                #[cfg(target_os = "linux")]
+                let safe = screen;
                 let progress = ui.ctx().animate_bool_with_time(
                     Id::unique("orb-sidebar"),
                     self.sidebar_open,
                     0.18,
                 );
                 let drawer_visible = self.sidebar_open || progress > 0.0;
-                let body = if drawer_visible {
+                let body_bounds = if cfg!(target_os = "linux") {
+                    Rect::from_min_max(
+                        pos2(safe.left() + sidebar_width(screen) * progress, safe.top()),
+                        safe.max,
+                    )
+                } else {
+                    safe
+                };
+                let body = if drawer_visible && cfg!(target_os = "android") {
                     UiBuilder::new().disabled()
                 } else {
                     UiBuilder::new()
                 };
                 ui.scope_builder(body, |ui| {
                     if self.page != Page::Home {
-                        self.secondary_page(ui, screen, safe, drawer_visible);
+                        self.secondary_page(ui, body_bounds, body_bounds, drawer_visible);
                     } else {
-                        self.home_page(ui, safe, drawer_visible);
+                        self.home_page(ui, body_bounds, drawer_visible);
                     }
                 });
                 if drawer_visible {
                     self.sidebar(ui, screen, safe, progress);
                 }
             });
+        #[cfg(target_os = "android")]
         self.projects
             .finish_composer_frame(ui.ctx(), &self.activity);
         self.remember_page();
     }
 
+    #[cfg(target_os = "android")]
     fn output_hook(&mut self, _: &egui::Context, output: &mut egui::FullOutput) {
         // Winit keeps a separate clipboard on Android. Mirror egui's text copy commands
         // to the system clipboard while keeping the original commands for in-app paste.
@@ -1248,29 +1430,39 @@ fn paint_navigation_icon(
     }
 }
 
+#[cfg(target_os = "android")]
 #[unsafe(no_mangle)]
-fn android_main(activity: AndroidApp) {
+fn android_main(activity: OrbPlatform) {
     let options = eframe::NativeOptions {
         android_app: Some(activity.clone()),
         ..Default::default()
     };
+    run(activity, options).expect("Orb startup failed");
+}
+
+fn run(activity: OrbPlatform, options: eframe::NativeOptions) -> eframe::Result {
     eframe::run_native(
         "Orb",
         options,
         Box::new(move |context| {
             context.egui_ctx.set_theme(egui::ThemePreference::Dark);
-            composer_input::install(&context.egui_ctx);
-            install_android_fonts(&context.egui_ctx);
+            #[cfg(target_os = "android")]
+            {
+                composer_input::install(&context.egui_ctx);
+                install_android_fonts(&context.egui_ctx);
+            }
             install_copy_icon(&context.egui_ctx);
-            let page_path = activity
-                .internal_data_path()
-                .map(|root| root.join("last-page.json"));
+            let root = activity.internal_data_path();
+            #[cfg(target_os = "android")]
+            let page_path = root.as_ref().map(|root| root.join("last-page.json"));
+            #[cfg(target_os = "linux")]
+            let page_path = Some(activity.config.join("last-page.json"));
             let last_page: SavedPage = page_path
                 .as_ref()
                 .and_then(|path| fs::read(path).ok())
                 .and_then(|bytes| serde_json::from_slice(&bytes).ok())
                 .unwrap_or_default();
-            let mut servers = servers::Servers::new(&activity);
+            let mut servers = servers::Servers::new(root.clone());
             let page = match &last_page {
                 SavedPage::Home => Page::Home,
                 SavedPage::Projects => Page::Projects,
@@ -1283,14 +1475,20 @@ fn android_main(activity: AndroidApp) {
             };
             Ok(Box::new(Orb {
                 tailnet: tailnet::Tailnet::new(&activity),
-                ssh_key: ssh_key_card::SshKeyCard::new(&activity),
+                ssh_key: ssh_key_card::SshKeyCard::new(root.as_deref()),
                 servers,
                 desktops: desktops::Desktops::default(),
-                projects: projects::Projects::new(activity.internal_data_path()),
-                home: home::Home::new(activity.internal_data_path()),
+                projects: projects::Projects::new(root.clone()),
+                home: home::Home::new(root),
+                #[cfg(target_os = "linux")]
+                linux_settings: linux::settings::Settings::new(
+                    activity.config.join("settings.json"),
+                    &context.egui_ctx,
+                ),
                 activity,
+                #[cfg(target_os = "android")]
                 update: Update::Idle,
-                sidebar_open: false,
+                sidebar_open: cfg!(target_os = "linux"),
                 page,
                 page_path,
                 last_page,
@@ -1298,5 +1496,4 @@ fn android_main(activity: AndroidApp) {
             }))
         }),
     )
-    .expect("Orb startup failed");
 }

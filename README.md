@@ -1,12 +1,22 @@
 # Orb
 
-An Android app built with Rust and egui. Home shows a tower for each connected server. Pinch to zoom, tap **Fit** to recenter the view, or tap an Orb to open its project chat. Open the sidebar with the menu button to view the installed version and tap **Update** to check the latest stable GitHub release. When a newer version is available, Orb downloads the APK in the background, verifies its SHA-256 against the GitHub release, and hands it to the Android installer. Android may ask you to allow installs from Orb and confirm the update.
+An Android and Linux app built with Rust and egui. Home shows a tower for each connected server. Zoom the view, use **Fit** to recenter, or select an Orb to open its project chat.
 
 [Download the Android APK](https://github.com/builtbyorb/orb-app/releases/latest)
 
 Find installation instructions for Orb and Orb Desktop in [orb-lib](https://github.com/builtbyorb/orb-lib#readme).
 
-## Build
+On Android, tap **Update** in the sidebar to check the latest stable GitHub release. Orb downloads the APK, verifies its SHA-256, and opens the Android installer. Android may ask you to allow installs from Orb and confirm the update.
+
+## Linux
+
+If the matching release includes `Orb-linux-x86_64.tar.gz`, download it on Arch Linux x86_64, extract it, and run `./orb`. The attachment picker uses Zenity.
+
+With Rust, Go 1.27.4 or newer, a C toolchain, and Python 3 installed, run `bash linux/install.sh`. Open **Orb** from the app menu or run `~/.local/bin/orb`. Open **Settings → Tailscale** to sign in as the dedicated `orb-linux` device. Orb keeps this identity in its own data directory and uses it for server connections. Open **Server** to configure SSH to a peer, then use **Projects** and **Desktops**. The attachment picker uses Zenity.
+
+Orb stores window navigation in `${XDG_CONFIG_HOME:-~/.config}/orb` and local data in `${XDG_DATA_HOME:-~/.local/share}/orb`. Run the same install script to update a Linux build.
+
+## Android build
 
 Install Go 1.27.4 or newer for the embedded Tailscale library. Install the Rust `aarch64-linux-android` target, JDK, Android SDK 35, Build Tools 35.0.0, and NDK 28.2.13676358. The build script runs on Linux and uses `zip`.
 
@@ -14,4 +24,7 @@ Set `ORB_KEYSTORE` to the absolute path of a PKCS12 Android signing keystore wit
 
 ## Release
 
-Keep the Cargo version and Android manifest version name in sync. Increase the Android version code for every new release and sign with the same key. Publish a stable GitHub release with the tag `v<version>` and upload the generated `Orb-android-arm64.apk` asset under that exact name.
+Keep the Cargo version and Android manifest version name in sync. Increase the Android version code for every new release and sign with the same key. Publish a stable GitHub release with the tag `v<version>` and upload both platform assets.
+
+- Android ARM64 uses the signed `Orb-android-arm64.apk` from `android/build.sh`.
+- Arch Linux x86_64 uses `Orb-linux-x86_64.tar.gz`. Build with `cargo build --locked --release --bin orb` on x86_64 Arch Linux and archive `target/release/orb` as `orb` alongside `LICENSE`.

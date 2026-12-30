@@ -103,7 +103,7 @@ func OrbSSHStart(id, user, identity, pinned *C.char, port C.int, password *C.cha
 		return 0
 	}
 	mu.Lock()
-	run := current
+	parent, dial := sshNetwork()
 	var ip string
 	peerID := C.GoString(id)
 	for _, device := range peers {
@@ -112,11 +112,10 @@ func OrbSSHStart(id, user, identity, pinned *C.char, port C.int, password *C.cha
 			break
 		}
 	}
-	if run == nil || run.node == nil || run.ctx.Err() != nil || ip == "" {
+	if dial == nil || ip == "" {
 		mu.Unlock()
 		return 0
 	}
-	dial, parent := run.node.Dial, run.ctx
 	mu.Unlock()
 
 	sshMu.Lock()

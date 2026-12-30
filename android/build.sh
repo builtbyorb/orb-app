@@ -14,7 +14,9 @@ export CC_aarch64_linux_android="$toolchain/aarch64-linux-android28-clang"
 export CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="$CC_aarch64_linux_android"
 libs="$out/lib/arm64-v8a"
 mkdir -p "$libs"
-export CARGO_TARGET_AARCH64_LINUX_ANDROID_RUSTFLAGS="-Lnative=$libs -C link-arg=-Wl,-z,max-page-size=16384"
+# Cargo splits plain RUSTFLAGS on spaces, including spaces in the checkout path.
+printf -v CARGO_ENCODED_RUSTFLAGS '%s\x1f%s\x1f%s' "-Lnative=$libs" -C 'link-arg=-Wl,-z,max-page-size=16384'
+export CARGO_ENCODED_RUSTFLAGS
 (
     cd android/tailnet
     GOOS=android GOARCH=arm64 CGO_ENABLED=1 CC="$CC_aarch64_linux_android" \

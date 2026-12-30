@@ -16,7 +16,7 @@ const ACCENT: Color32 = Color32::from_rgb(255, 193, 142);
 const GREEN: Color32 = Color32::from_rgb(121, 205, 152);
 const MAX_FRAME: usize = 8 * 1024 * 1024 + 1;
 
-#[link(name = "orbts")]
+#[cfg_attr(target_os = "android", link(name = "orbts"))]
 unsafe extern "C" {
     fn OrbDesktopsStatus(id: *const c_char, buf: *mut c_char, size: c_int) -> c_int;
     fn OrbDesktopsRequest(id: *const c_char, request: *const c_char) -> c_int;
