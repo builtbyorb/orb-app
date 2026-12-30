@@ -1,5 +1,6 @@
 """Orb's SSH transport for the installed Pip runner protocol."""
 import json
+import errno
 import os
 import pathlib
 import re
@@ -180,6 +181,75 @@ def catalog():
     return projects
 
 
+def browse_folders(location):
+    if location is None:
+        projects = HOME / "Projects"
+        directory = projects if projects.is_dir() and os.access(projects, os.R_OK | os.X_OK) else HOME
+    else:
+        directory = pathlib.Path(location)
+    if not directory.is_absolute():
+        raise ValueError("Choose an absolute folder on this server.")
+    names = []
+    with os.scandir(directory) as entries:
+        for entry in entries:
+            try:
+                entry.name.encode("utf-8")
+                if entry.is_dir():
+                    names.append(entry.name)
+            except (OSError, UnicodeError):
+                continue
+    names.sort(key=lambda name: (name.casefold(), name))
+    return dict(path=str(directory), folders=names)
+
+
+def folder_name(value, new=False):
+    if (not isinstance(value, str) or not value.strip() or value in (".", "..")
+            or "/" in value or "\0" in value
+            or (new and (value != value.strip()
+                         or any(not char.isprintable() for char in value)))):
+        raise ValueError("Enter one folder name without slashes or leading or trailing spaces.")
+    return value
+
+
+def edit_folder(root, request):
+    operation = request.get("operation")
+    if operation == "create":
+        target = root / folder_name(request.get("name"), new=True)
+        try:
+            target.mkdir()
+        except FileExistsError:
+            raise ValueError("A file or folder with that name already exists.") from None
+        return
+    if operation not in ("rename", "delete"):
+        raise ValueError("Unsupported folder action.")
+    source = root / folder_name(request.get("source"))
+    if not source.is_dir() and not source.is_symlink():
+        raise ValueError("That folder is no longer available.")
+    if operation == "rename":
+        target = root / folder_name(request.get("name"), new=True)
+        if source == target:
+            raise ValueError("Choose a different folder name.")
+        if os.path.lexists(target):
+            raise ValueError("A file or folder with that name already exists.")
+        result = subprocess.run(["mv", "-T", "-n", "--", str(source), str(target)],
+                                capture_output=True, text=True, timeout=10)
+        if result.returncode:
+            raise ValueError(result.stderr.strip() or "Couldn’t rename the folder.")
+        if os.path.lexists(source):
+            raise ValueError("A file or folder with that name already exists.")
+    elif source.is_symlink():
+        source.unlink()
+    elif request.get("recursive") is True:
+        shutil.rmtree(source)
+    else:
+        try:
+            source.rmdir()
+        except OSError as error:
+            if error.errno in (errno.ENOTEMPTY, errno.EEXIST):
+                raise ValueError("This folder contains files. Select Delete contents to remove them.") from None
+            raise
+
+
 def run_node(source, data, timeout):
     node = RUNNER / "node"
     exe = str(node) if node.is_file() else shutil.which("node")
@@ -346,10 +416,16 @@ def main():
         emit(dict(projects=catalog(), installed=(RUNNER / "runner.js").is_file() and not repair,
                   repair=repair))
         return
+    if mode == "browse":
+        emit(browse_folders(req.get("root")))
+        return
     root = pathlib.Path(req["root"])
     if not root.is_absolute() or not root.is_dir():
         raise ValueError("Choose an existing absolute project folder on this host.")
-    if mode == "chat":
+    if mode == "folder_edit":
+        edit_folder(root, req)
+        emit(dict(changed=True))
+    elif mode == "chat":
         bridge(dict(req, op="join", seq=1), source)
     elif mode == "register":
         projects = catalog()

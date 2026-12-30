@@ -42,6 +42,7 @@ import android.view.inputmethod.InputConnection;
 import android.view.inputmethod.InputConnectionWrapper;
 import android.view.inputmethod.InputContentInfo;
 import android.view.inputmethod.InputMethodManager;
+import android.view.inputmethod.TextAttribute;
 import android.widget.EditText;
 import android.webkit.MimeTypeMap;
 import android.widget.Toast;
@@ -205,9 +206,18 @@ public final class OrbActivity extends NativeActivity {
 
     private void createComposer() {
         composer = new EditText(this) {
-            private boolean suggestionCanHandle(KeyEvent event) {
-                return composerKey != null && length() == 0 && !composerHint.isEmpty()
-                        && event.hasNoModifiers();
+            private boolean hasSuggestion() {
+                return composerKey != null && length() == 0 && !composerHint.isEmpty();
+            }
+
+            private boolean acceptSuggestion() {
+                if (!hasSuggestion()) return false;
+                String accepted = composerHint;
+                composerHint = "";
+                setHint("Ask Codex…");
+                getText().append(accepted);
+                setSelection(length());
+                return true;
             }
 
             private void suggestKeyAction(String action) {
@@ -216,11 +226,13 @@ public final class OrbActivity extends NativeActivity {
             }
 
             private boolean swallowingEscape;
+            private boolean swallowingSpace;
 
             @Override
             public boolean onKeyPreIme(int code, KeyEvent event) {
                 if (code == KeyEvent.KEYCODE_ESCAPE) {
-                    if (event.getAction() == KeyEvent.ACTION_DOWN && suggestionCanHandle(event)) {
+                    if (event.getAction() == KeyEvent.ACTION_DOWN && hasSuggestion()
+                            && event.hasNoModifiers()) {
                         if (event.getRepeatCount() == 0) {
                             swallowingEscape = true;
                             suggestKeyAction("dismiss");
@@ -237,10 +249,14 @@ public final class OrbActivity extends NativeActivity {
 
             @Override
             public boolean onKeyDown(int code, KeyEvent event) {
-                if ((code == KeyEvent.KEYCODE_TAB || code == KeyEvent.KEYCODE_ESCAPE)
-                        && suggestionCanHandle(event)) {
+                if (code == KeyEvent.KEYCODE_SPACE && (swallowingSpace
+                        || (event.hasNoModifiers() && event.getRepeatCount() == 0 && acceptSuggestion()))) {
+                    swallowingSpace = true;
+                    return true;
+                }
+                if (code == KeyEvent.KEYCODE_ESCAPE && event.hasNoModifiers() && hasSuggestion()) {
                     if (event.getRepeatCount() == 0) {
-                        suggestKeyAction(code == KeyEvent.KEYCODE_TAB ? "accept" : "dismiss");
+                        suggestKeyAction("dismiss");
                     }
                     return true;
                 }
@@ -248,14 +264,35 @@ public final class OrbActivity extends NativeActivity {
             }
 
             @Override
+            public boolean onKeyUp(int code, KeyEvent event) {
+                if (code == KeyEvent.KEYCODE_SPACE && swallowingSpace) {
+                    swallowingSpace = false;
+                    return true;
+                }
+                return super.onKeyUp(code, event);
+            }
+
+            @Override
             public InputConnection onCreateInputConnection(EditorInfo info) {
                 InputConnection connection = super.onCreateInputConnection(info);
-                if (connection == null || Build.VERSION.SDK_INT >= 31) return connection;
-                info.contentMimeTypes = ATTACHMENT_TYPES.clone();
+                if (connection == null) return null;
+                if (Build.VERSION.SDK_INT < 31) info.contentMimeTypes = ATTACHMENT_TYPES.clone();
                 return new InputConnectionWrapper(connection, false) {
                     @Override
+                    public boolean commitText(CharSequence text, int newCursorPosition) {
+                        return (" ".contentEquals(text) && acceptSuggestion())
+                                || super.commitText(text, newCursorPosition);
+                    }
+
+                    @Override
+                    public boolean commitText(CharSequence text, int newCursorPosition, TextAttribute attributes) {
+                        return (" ".contentEquals(text) && acceptSuggestion())
+                                || super.commitText(text, newCursorPosition, attributes);
+                    }
+
+                    @Override
                     public boolean commitContent(InputContentInfo content, int flags, Bundle options) {
-                        if (composerKey == null || content == null
+                        if (Build.VERSION.SDK_INT >= 31 || composerKey == null || content == null
                                 || !"content".equals(content.getContentUri().getScheme())) {
                             return super.commitContent(content, flags, options);
                         }

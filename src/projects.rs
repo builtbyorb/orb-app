@@ -13,7 +13,7 @@ use std::{
     ffi::{CString, c_char, c_int},
     fs,
     io::Read,
-    path::PathBuf,
+    path::{Path, PathBuf},
     time::{Duration, Instant},
 };
 use winit::platform::android::activity::AndroidApp;
@@ -201,9 +201,61 @@ impl Catalog {
 
 struct FolderDialog {
     host: String,
-    path: String,
+    listing: Option<FolderListing>,
+    browse: Option<Stream>,
     request: Option<Stream>,
+    edit: Option<FolderEdit>,
     error: Option<String>,
+    show_hidden: bool,
+}
+
+#[derive(Deserialize)]
+struct FolderListing {
+    path: String,
+    folders: Vec<String>,
+}
+
+enum FolderAction {
+    Create,
+    Rename(String),
+    Delete(String),
+}
+
+struct FolderEdit {
+    action: FolderAction,
+    name: String,
+    recursive: bool,
+}
+
+impl FolderDialog {
+    fn navigate(&mut self, path: Option<&str>) {
+        self.browse = Stream::open(&self.host, json!({"mode":"browse","root":path}));
+        self.error = self
+            .browse
+            .is_none()
+            .then(|| "Couldn’t reach this server over SSH.".into());
+    }
+
+    fn poll_listing(&mut self) {
+        let Some(browse) = &mut self.browse else {
+            return;
+        };
+        self.error = match browse.read() {
+            Ok(None) => return,
+            Ok(Some(event)) if event["error"].is_string() => {
+                event["error"].as_str().map(str::to_owned)
+            }
+            Ok(Some(event)) => match serde_json::from_value::<FolderListing>(event) {
+                Ok(listing) => {
+                    self.listing = Some(listing);
+                    None
+                }
+                Err(error) => Some(format!("Couldn’t list this folder. {error}")),
+            },
+            Err(()) => Some("The folder listing was interrupted. Try again.".into()),
+        };
+        self.browse = None;
+    }
 }
 
 #[derive(Default, Deserialize)]
@@ -729,11 +781,15 @@ impl Chat {
         );
     }
 
-    fn use_suggestion(&mut self, draft: &mut Draft) {
-        if draft.text.is_empty() && draft.attachments.is_empty() && !self.running {
-            draft.text = std::mem::take(&mut self.suggestion.hint);
-        }
-        self.suggestion = PromptSuggestion::default();
+    fn suggested_prompt(&self, draft: &Draft) -> Option<&str> {
+        nonempty(&self.suggestion.hint).filter(|_| {
+            draft.text.is_empty()
+                && draft.attachments.is_empty()
+                && !self.running
+                && self.queue.is_empty()
+                && self.pending.is_none()
+                && self.joined
+        })
     }
 
     fn event(&mut self, draft: &mut Draft, event: Value) {
@@ -945,17 +1001,12 @@ impl Projects {
         }
         if let Ok(Some(action)) = self.composer.take_hint_action(activity)
             && let Some((key, action)) = action.split_once('\n')
+            && action == "dismiss"
             && let Some(chat) = &mut self.chat
             && chat.selected.key() == key
             && !chat.suggestion.hint.is_empty()
         {
-            if action == "accept" {
-                let draft = self.saved.drafts.entry(key.to_owned()).or_default();
-                chat.use_suggestion(draft);
-                self.save();
-            } else {
-                chat.suggestion = PromptSuggestion::default();
-            }
+            chat.suggestion = PromptSuggestion::default();
         }
     }
 
@@ -964,7 +1015,7 @@ impl Projects {
             && let Some(chat) = &mut self.chat
         {
             let key = chat.selected.key();
-            let text = &self.saved.drafts[&key].text;
+            let draft = &self.saved.drafts[&key];
             let pick_files = std::mem::take(&mut chat.pick_files);
             let font_size = egui::TextStyle::Body
                 .resolve(&ctx.style_of(ctx.theme()))
@@ -972,8 +1023,12 @@ impl Projects {
             self.composer.show(
                 activity,
                 &key,
-                text,
-                &chat.suggestion.hint,
+                &draft.text,
+                if covered {
+                    ""
+                } else {
+                    chat.suggested_prompt(draft).unwrap_or("")
+                },
                 rect,
                 ctx.pixels_per_point(),
                 font_size,
@@ -1215,12 +1270,17 @@ impl Projects {
                     })
                     .or_else(|| hosts.first());
                 if let Some((host, _)) = preferred {
-                    self.folder = Some(FolderDialog {
+                    let mut folder = FolderDialog {
                         host: host.clone(),
-                        path: String::new(),
+                        listing: None,
+                        browse: None,
                         request: None,
+                        edit: None,
                         error: None,
-                    });
+                        show_hidden: false,
+                    };
+                    folder.navigate(None);
+                    self.folder = Some(folder);
                 }
             }
             let body = Rect::from_min_max(
@@ -1395,16 +1455,26 @@ impl Projects {
             return;
         };
         let selected_host = hosts.iter().find(|(id, _)| *id == folder.host);
-        if selected_host.is_none() && folder.request.take().is_some() {
+        if selected_host.is_none() {
+            folder.request = None;
+            folder.browse = None;
             folder.error =
                 Some("The server disconnected. Choose another server or reconnect.".into());
         }
+        folder.poll_listing();
         if let Some(request) = &mut folder.request {
             match request.read() {
                 Ok(None) => {}
                 Ok(Some(event)) => {
                     folder.request = None;
-                    if let Some((host, label)) = selected_host
+                    if event["changed"] == true && folder.edit.take().is_some() {
+                        self.catalog
+                            .entry(folder.host.clone())
+                            .or_default()
+                            .request(&folder.host, "catalog");
+                        let path = folder.listing.as_ref().map(|listing| listing.path.clone());
+                        folder.navigate(path.as_deref());
+                    } else if let Some((host, label)) = selected_host
                         && let Ok(project) = serde_json::from_value(event["project"].clone())
                     {
                         let selection = Selection {
@@ -1416,23 +1486,26 @@ impl Projects {
                         self.catalog.remove(host);
                         self.select(Some(selection));
                         return;
+                    } else {
+                        folder.error = Some(
+                            event["error"]
+                                .as_str()
+                                .unwrap_or("The server didn’t confirm the folder operation.")
+                                .into(),
+                        );
                     }
-                    folder.error = Some(
-                        event["error"]
-                            .as_str()
-                            .unwrap_or("The server didn’t return a project folder.")
-                            .into(),
-                    );
                 }
                 Err(()) => {
                     folder.request = None;
-                    folder.error = Some("Couldn’t open this folder over SSH.".into());
+                    folder.error = Some(
+                        "The server disconnected before confirming the folder operation.".into(),
+                    );
                 }
             }
         }
 
         let width = (safe.width() - 56.0).clamp(140.0, 340.0);
-        let id = egui::Id::unique("open-project-folder-modal");
+        let id = egui::Id::unique(("open-project-folder-modal", folder.edit.is_some()));
         let ctx = ui.ctx();
         let modal = egui::Modal::new(id)
             .area(egui::Modal::default_area(id).anchor(
@@ -1443,6 +1516,10 @@ impl Projects {
             .show(ctx, |ui| {
                 ui.set_width(width);
                 let mut close = false;
+                if folder.edit.is_some() {
+                    edit_project_folder(ui, folder, selected_host.is_some());
+                    return false;
+                }
                 let (heading, _) = ui.allocate_exact_size(vec2(width, 28.0), egui::Sense::hover());
                 paint_header_label(
                     ui,
@@ -1486,31 +1563,23 @@ impl Projects {
                                 for (host, name) in hosts {
                                     if menu_choice(ui, name, row_width, folder.host == *host, None)
                                     {
-                                        folder.host.clone_from(host);
-                                        folder.error = None;
+                                        if folder.host != *host {
+                                            folder.host.clone_from(host);
+                                            folder.listing = None;
+                                            folder.navigate(None);
+                                        }
                                         ui.close();
                                     }
                                 }
                             });
                     });
-                ui.weak("Folder path");
-                let path_label = Frame::NONE
-                    .fill(Color32::from_rgb(25, 25, 28))
-                    .stroke(Stroke::new(1.0, Color32::from_gray(69)))
-                    .inner_margin(7)
-                    .show(ui, |ui| {
-                        ui.add_enabled(
-                            !pending,
-                            egui::TextEdit::singleline(&mut folder.path)
-                                .frame(Frame::NONE)
-                                .hint_text("/path/to/project")
-                                .desired_width((width - 16.0).max(1.0)),
-                        )
-                    })
-                    .inner;
-                if path_label.changed() {
-                    folder.error = None;
-                }
+                let list_height = (safe.height() - 242.0).clamp(72.0, 264.0);
+                browse_project_folders(
+                    ui,
+                    folder,
+                    selected_host.is_some() && !pending,
+                    list_height,
+                );
                 let installed = self
                     .catalog
                     .get(&folder.host)
@@ -1529,10 +1598,12 @@ impl Projects {
                     .corner_radius(0)
                     .fill(SIDEBAR_ACCENT)
                     .min_size(vec2(80.0, 31.0));
-                    let can_open = !pending
+                    let can_open = folder.edit.is_none()
+                        && !pending
                         && installed
                         && selected_host.is_some()
-                        && folder.path.trim().starts_with('/');
+                        && folder.browse.is_none()
+                        && folder.listing.is_some();
                     let clicked = ui.add_enabled(can_open, action).clicked();
                     close |= ui
                         .add(
@@ -1541,12 +1612,10 @@ impl Projects {
                                 .min_size(vec2(62.0, 31.0)),
                         )
                         .clicked();
-                    let enter = path_label.lost_focus()
-                        && ui.input(|input| input.key_pressed(egui::Key::Enter));
-                    if can_open && (clicked || enter) {
+                    if clicked && let Some(listing) = &folder.listing {
                         folder.request = Stream::open(
                             &folder.host,
-                            json!({"mode":"register","root":folder.path.trim()}),
+                            json!({"mode":"register","root":listing.path}),
                         );
                         folder.error = folder
                             .request
@@ -1561,18 +1630,319 @@ impl Projects {
         if back && modal.any_popup_open {
             egui::Popup::close_all(ctx);
         }
-        if modal.inner || modal.should_close() || (back && !modal.any_popup_open) {
-            self.folder = None;
+        if folder.request.is_none()
+            && (modal.inner || modal.should_close() || (back && !modal.any_popup_open))
+        {
+            if folder.edit.take().is_some() {
+                folder.error = None;
+            } else {
+                self.folder = None;
+            }
         }
     }
 }
 
+fn browse_project_folders(ui: &mut Ui, folder: &mut FolderDialog, enabled: bool, height: f32) {
+    let path = folder
+        .listing
+        .as_ref()
+        .map(|listing| Path::new(&listing.path));
+    let mut destination = None;
+    let mut edit = None;
+    ui.allocate_ui_with_layout(
+        vec2(ui.available_width(), 32.0),
+        Layout::left_to_right(Align::Center),
+        |ui| {
+            let parent = path.and_then(Path::parent);
+            let size = vec2(51.0, 32.0);
+            if ui
+                .add_enabled(
+                    enabled && parent.is_some(),
+                    Button::new("↑ Up").corner_radius(0).min_size(size),
+                )
+                .clicked()
+                && let Some(parent) = parent
+            {
+                destination = Some(parent.to_path_buf());
+            }
+            let label = path.map_or("Folders", folder_display_name);
+            let button = ui
+                .add_enabled(
+                    enabled && path.is_some(),
+                    Button::new(label)
+                        .right_text("⌄")
+                        .corner_radius(0)
+                        .min_size(vec2(ui.available_width(), size.y))
+                        .truncate(),
+                )
+                .on_hover_text(path.and_then(Path::to_str).unwrap_or(label));
+            egui::Popup::menu(&button)
+                .frame(square_popup_frame(ui))
+                .show(|ui| {
+                    egui::ScrollArea::vertical()
+                        .max_height(144.0)
+                        .show(ui, |ui| {
+                            if let Some(path) = path {
+                                for ancestor in path.ancestors() {
+                                    if let Some(label) = ancestor.to_str()
+                                        && ui.add(Button::new(label).corner_radius(0)).clicked()
+                                    {
+                                        destination = Some(ancestor.to_path_buf());
+                                        ui.close();
+                                    }
+                                }
+                            }
+                        });
+                });
+        },
+    );
+    ui.allocate_ui_with_layout(
+        vec2(ui.available_width(), 30.0),
+        Layout::left_to_right(Align::Center),
+        |ui| {
+            ui.checkbox(&mut folder.show_hidden, "Show hidden");
+            if folder.browse.is_some() {
+                ui.add(egui::Spinner::new().size(13.0));
+            } else if enabled && folder.error.is_some() && ui.small_button("Reload").clicked() {
+                destination = Some(path.unwrap_or(Path::new("")).to_path_buf());
+            }
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if ui
+                    .add_enabled(
+                        enabled && path.is_some() && folder.browse.is_none(),
+                        Button::new("+ New folder")
+                            .corner_radius(0)
+                            .min_size(vec2(0.0, 30.0)),
+                    )
+                    .clicked()
+                {
+                    edit = Some(FolderEdit {
+                        action: FolderAction::Create,
+                        name: String::new(),
+                        recursive: false,
+                    });
+                }
+            });
+        },
+    );
+    Frame::new()
+        .stroke(Stroke::new(1.0, Color32::from_gray(48)))
+        .fill(Color32::from_rgb(23, 23, 26))
+        .show(ui, |ui| {
+            ui.set_min_height(height);
+            ui.set_width(ui.available_width());
+            let Some(listing) = &folder.listing else {
+                ui.weak(if folder.browse.is_some() {
+                    "Loading folders…"
+                } else {
+                    "No folder loaded."
+                });
+                return;
+            };
+            let visible: Vec<_> = listing
+                .folders
+                .iter()
+                .filter(|name| folder.show_hidden || !name.starts_with('.'))
+                .collect();
+            if visible.is_empty() {
+                ui.weak("No subfolders");
+            }
+            ui.add_enabled_ui(enabled && folder.browse.is_none(), |ui| {
+                egui::ScrollArea::vertical()
+                    .id_salt((&folder.host, &listing.path))
+                    .max_height(height)
+                    .auto_shrink([false, false])
+                    .show_rows(ui, 34.0, visible.len(), |ui, range| {
+                        for name in &visible[range] {
+                            ui.push_id(name, |ui| {
+                                ui.horizontal(|ui| {
+                                    let width =
+                                        ui.available_width() - 34.0 - ui.spacing().item_spacing.x;
+                                    if folder_row(ui, name, name, 16.0, width) {
+                                        destination = Some(Path::new(&listing.path).join(name));
+                                    }
+                                    let button = ui
+                                        .add_sized([34.0, 34.0], Button::new("⋯").corner_radius(0))
+                                        .on_hover_text("Folder actions");
+                                    egui::Popup::menu(&button)
+                                        .frame(square_popup_frame(ui))
+                                        .show(|ui| {
+                                            if ui
+                                                .add(Button::new("Rename").corner_radius(0))
+                                                .clicked()
+                                            {
+                                                edit = Some(FolderEdit {
+                                                    action: FolderAction::Rename((*name).clone()),
+                                                    name: (*name).clone(),
+                                                    recursive: false,
+                                                });
+                                                ui.close();
+                                            }
+                                            if ui
+                                                .add(Button::new("Delete").corner_radius(0))
+                                                .clicked()
+                                            {
+                                                edit = Some(FolderEdit {
+                                                    action: FolderAction::Delete((*name).clone()),
+                                                    name: String::new(),
+                                                    recursive: false,
+                                                });
+                                                ui.close();
+                                            }
+                                        });
+                                })
+                            });
+                        }
+                    });
+            });
+        });
+    if let Some(destination) = destination {
+        folder.navigate(destination.to_str().filter(|path| !path.is_empty()));
+    }
+    if edit.is_some() {
+        folder.edit = edit;
+        folder.error = None;
+    }
+}
+
+fn folder_display_name(path: &Path) -> &str {
+    path.file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("Filesystem")
+}
+
+fn edit_project_folder(ui: &mut Ui, folder: &mut FolderDialog, connected: bool) {
+    let Some(edit) = &mut folder.edit else { return };
+    let (heading, operation, source, action_label) = match &edit.action {
+        FolderAction::Create => ("New folder", "create", "", "Create"),
+        FolderAction::Rename(name) => ("Rename folder", "rename", name.as_str(), "Rename"),
+        FolderAction::Delete(name) => ("Delete folder?", "delete", name.as_str(), "Delete"),
+    };
+    let pending = folder.request.is_some();
+    ui.heading(heading);
+    ui.separator();
+    let Some(listing) = &folder.listing else {
+        return;
+    };
+    let destination = Path::new(&listing.path);
+    ui.label(RichText::new(folder_display_name(destination)).weak())
+        .on_hover_text(&listing.path);
+    let validation = if operation == "delete" {
+        ui.label(source);
+        ui.label("This permanently deletes the selected folder on the server.");
+        ui.add_enabled_ui(!pending, |ui| {
+            ui.checkbox(&mut edit.recursive, "Delete contents too");
+        });
+        None
+    } else {
+        ui.label("Folder name");
+        if Frame::new()
+            .fill(Color32::from_rgb(25, 25, 28))
+            .stroke(Stroke::new(1.0, Color32::from_gray(69)))
+            .inner_margin(7)
+            .show(ui, |ui| {
+                ui.add_enabled(
+                    !pending,
+                    egui::TextEdit::singleline(&mut edit.name)
+                        .frame(Frame::NONE)
+                        .hint_text("Folder name")
+                        .desired_width(ui.available_width()),
+                )
+            })
+            .inner
+            .changed()
+        {
+            folder.error = None;
+        }
+        if operation == "rename" {
+            ui.weak("Existing chats stay linked to their original folder path.");
+        }
+        let name = edit.name.as_str();
+        if name.trim().is_empty() {
+            Some("Enter a folder name.")
+        } else if name != name.trim()
+            || matches!(name, "." | "..")
+            || name.contains('/')
+            || name.chars().any(char::is_control)
+        {
+            Some("Use one name without slashes, control characters, or surrounding spaces.")
+        } else if name == source {
+            Some("Choose a different folder name.")
+        } else if listing.folders.iter().any(|entry| entry == name) {
+            Some("A folder with that name already exists.")
+        } else {
+            None
+        }
+    };
+    if let Some(error) = folder
+        .error
+        .as_deref()
+        .or(validation.filter(|_| !edit.name.is_empty()))
+    {
+        ui.colored_label(SIDEBAR_ACCENT, error);
+    }
+    ui.separator();
+    let cancel = ui
+        .allocate_ui_with_layout(
+            vec2(ui.available_width(), 31.0),
+            Layout::right_to_left(Align::Center),
+            |ui| {
+                let fill = if operation == "delete" {
+                    Color32::from_rgb(140, 53, 59)
+                } else {
+                    SIDEBAR_ACCENT
+                };
+                let text = if operation == "delete" {
+                    Color32::WHITE
+                } else {
+                    Color32::from_rgb(37, 26, 21)
+                };
+                let action = Button::new(
+                    RichText::new(if pending { "Working…" } else { action_label }).color(text),
+                )
+                .corner_radius(0)
+                .fill(fill)
+                .min_size(vec2(72.0, 31.0));
+                if ui
+                    .add_enabled(connected && !pending && validation.is_none(), action)
+                    .clicked()
+                {
+                    folder.request = Stream::open(
+                        &folder.host,
+                        json!({
+                            "mode":"folder_edit","root":listing.path,"operation":operation,
+                            "source":source,"name":edit.name,"recursive":edit.recursive,
+                        }),
+                    );
+                    folder.error = folder
+                        .request
+                        .is_none()
+                        .then(|| "Couldn’t reach this server over SSH.".into());
+                }
+                ui.add_enabled(
+                    !pending,
+                    Button::new("Cancel")
+                        .corner_radius(0)
+                        .min_size(vec2(62.0, 31.0)),
+                )
+                .clicked()
+            },
+        )
+        .inner;
+    if cancel {
+        folder.edit = None;
+        folder.error = None;
+    }
+}
+
 fn project_folder_row(ui: &mut Ui, project: &Project) -> bool {
-    let (row, response) =
-        ui.allocate_exact_size(vec2(ui.available_width(), 34.0), egui::Sense::click());
-    response.widget_info(|| {
-        egui::WidgetInfo::labeled(egui::Role::Button, response.enabled(), &project.name)
-    });
+    folder_row(ui, &project.name, &project.root, 35.0, ui.available_width())
+}
+
+fn folder_row(ui: &mut Ui, name: &str, tooltip: &str, indent: f32, width: f32) -> bool {
+    let (row, response) = ui.allocate_exact_size(vec2(width.max(1.0), 34.0), egui::Sense::click());
+    response
+        .widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, response.enabled(), name));
     let fill = Color32::from_gray(if response.hovered() || response.has_focus() {
         39
     } else {
@@ -1585,11 +1955,14 @@ fn project_folder_row(ui: &mut Ui, project: &Project) -> bool {
         Stroke::new(1.0, Color32::from_gray(47)),
         egui::StrokeKind::Inside,
     );
-    paint_project_folder(ui, row.left_center() + vec2(35.0, 0.0), SIDEBAR_ACCENT);
+    paint_project_folder(ui, row.left_center() + vec2(indent, 0.0), SIDEBAR_ACCENT);
     paint_header_label(
         ui,
-        Rect::from_min_max(row.min + vec2(51.0, 0.0), row.max - vec2(29.0, 0.0)),
-        &project.name,
+        Rect::from_min_max(
+            row.min + vec2(indent + 16.0, 0.0),
+            row.max - vec2(29.0, 0.0),
+        ),
+        name,
         13.0,
         Color32::from_gray(224),
     );
@@ -1599,7 +1972,7 @@ fn project_folder_row(ui: &mut Ui, project: &Project) -> bool {
         false,
         Color32::from_gray(161),
     );
-    response.on_hover_text(&project.root).clicked()
+    response.on_hover_text(tooltip).clicked()
 }
 
 fn paint_project_chevron(ui: &Ui, center: egui::Pos2, down: bool, color: Color32) {
@@ -1902,8 +2275,7 @@ fn chat_view(
     let bounds = ui.max_rect();
     let (status, detail, busy) = chat_status(chat);
     let bar = bounds.shrink2(vec2(12.0, 0.0));
-    let hint = nonempty(&chat.suggestion.hint)
-        .filter(|_| draft.text.is_empty() && draft.attachments.is_empty() && !chat.running);
+    let hint = chat.suggested_prompt(draft);
     let hint_height = hint.map_or(0.0, |hint| {
         let font = egui::TextStyle::Body.resolve(ui.style());
         ui.painter()
@@ -2105,19 +2477,7 @@ fn chat_view(
                     if show_suggestion {
                         ui.horizontal(|ui| {
                             ui.set_min_height(24.0);
-                            let accept = Button::new(
-                                RichText::new("Use suggestion")
-                                    .small()
-                                    .color(SIDEBAR_ACCENT),
-                            )
-                            .frame(false);
-                            if ui
-                                .add_sized([88.0, 24.0], accept)
-                                .on_hover_text("Use suggestion · Tab")
-                                .clicked()
-                            {
-                                chat.use_suggestion(draft);
-                            }
+                            ui.label(RichText::new("Space to accept").small().weak());
                             if ui
                                 .add_sized([28.0, 24.0], Button::new("×").frame(false))
                                 .on_hover_text("Dismiss suggestion · Esc")
