@@ -1286,7 +1286,12 @@ impl eframe::App for Orb {
                         bar,
                         self.projects.tabs(),
                         self.page == Page::Projects,
+                        self.page == Page::Home,
                     );
+                    if actions.home {
+                        self.desktops.viewer = None;
+                        self.page = Page::Home;
+                    }
                     if let Some(index) = actions.close {
                         self.projects.close_tab(index);
                     }

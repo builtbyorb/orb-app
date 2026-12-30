@@ -1,4 +1,5 @@
 mod commands;
+mod image_gallery;
 #[cfg(target_os = "linux")]
 mod linux_input;
 mod preferences;
@@ -495,7 +496,7 @@ struct Chat {
     viewer_wait: Option<(String, Instant)>,
     inventory_requested: bool,
     jump_to_latest: bool,
-    image: Option<(String, egui::TextureHandle)>,
+    image: Option<image_gallery::Gallery>,
     archived_images: HashMap<String, Result<egui::TextureHandle, String>>,
     image_transfer: Option<ImageTransfer>,
     thumbnails: HashMap<String, Option<egui::TextureHandle>>,
@@ -1242,7 +1243,7 @@ impl Projects {
     }
 
     #[cfg(target_os = "linux")]
-    pub(super) fn tabs(&self) -> impl Iterator<Item = (&str, &str, bool)> {
+    pub(super) fn tabs(&self) -> impl ExactSizeIterator<Item = (&str, &str, bool)> {
         let active = self.saved.active.as_ref().map(Selection::key);
         self.saved.open_projects.iter().map(move |tab| {
             (
@@ -3222,25 +3223,10 @@ fn chat_view(
     if let Some(id) = preview {
         chat.request_image(ui.ctx(), id);
     }
-    if let Some((title, texture)) = &chat.image {
-        let mut open = true;
-        egui::Window::new(title)
-            .id(egui::Id::unique("project-chat-preview"))
-            .collapsible(false)
-            .resizable(false)
-            .anchor(egui::Align2::CENTER_CENTER, vec2(0.0, 0.0))
-            .open(&mut open)
-            .show(ui.ctx(), |ui| {
-                let max = vec2(bounds.width() - 34.0, bounds.height() * 0.70);
-                ui.add(
-                    egui::Image::new((texture.id(), texture.resolution_vec2()))
-                        .max_size(max)
-                        .shrink_to_fit(),
-                );
-            });
-        if !open {
-            chat.image = None;
-        }
+    if let Some(gallery) = &mut chat.image
+        && gallery.show(ui.ctx(), bounds)
+    {
+        chat.image = None;
     }
     let ready = chat.can_submit(draft);
     let composer = Rect::from_min_max(pos2(bar.left(), composer_top), pos2(bar.right(), bottom));
@@ -3861,7 +3847,7 @@ fn render_chat_image(
     images: &HashMap<String, Result<egui::TextureHandle, String>>,
     transfer: Option<&ImageTransfer>,
     connected: bool,
-    viewer: &mut Option<(String, egui::TextureHandle)>,
+    viewer: &mut Option<image_gallery::Gallery>,
     request: &mut Option<String>,
 ) {
     let size = vec2(ui.available_width().min(320.0), 166.0);
@@ -3900,8 +3886,15 @@ fn render_chat_image(
                     Color32::WHITE,
                 );
             }
-            if response.on_hover_text(name).clicked() {
-                *viewer = Some((name.to_owned(), texture.clone()));
+            if response
+                .on_hover_text(format!("Open {name}"))
+                .on_hover_cursor(egui::CursorIcon::ZoomIn)
+                .clicked()
+            {
+                *viewer = Some(image_gallery::Gallery::new(
+                    name.to_owned(),
+                    texture.clone(),
+                ));
             }
         }
         Err(error) => {
@@ -4645,7 +4638,12 @@ fn load_chat_image(host: &str, request: Value) -> Result<egui::ColorImage, Strin
                         .as_str()
                         .map_or_else(unavailable, str::to_owned)
                 })?;
-                return decode_image_limited(encoded, 8192, 128 * 1024 * 1024, 768);
+                let preview_size = if cfg!(target_os = "android") {
+                    1024
+                } else {
+                    1536
+                };
+                return decode_image_limited(encoded, 8192, 128 * 1024 * 1024, preview_size);
             }
             Ok(None) => std::thread::sleep(Duration::from_millis(30)),
             Err(()) => return Err(unavailable()),

@@ -1,16 +1,20 @@
 use crate::{SIDEBAR_ACCENT, SIDEBAR_MUTED, SIDEBAR_TEXT};
 use eframe::egui::{
-    self, Align2, Color32, CursorIcon, FontId, PointerButton, Rect, Sense, Stroke, StrokeKind, Ui,
-    UiBuilder, ViewportCommand, pos2, vec2,
+    self, Align, Align2, Color32, CursorIcon, Event, FontId, Key, Modifiers, PointerButton, Rect,
+    Sense, Stroke, StrokeKind, Ui, UiBuilder, ViewportCommand, pos2, vec2,
 };
 
 pub(crate) const HEIGHT: f32 = 40.0;
 const BACKGROUND: Color32 = Color32::from_rgb(22, 22, 27);
 const BORDER: Color32 = Color32::from_rgb(57, 54, 62);
 const CONTROL_WIDTH: f32 = 38.0;
+const TAB_HEIGHT: f32 = HEIGHT - 4.0;
+const ADD_WIDTH: f32 = 32.0;
+const ADD_GAP: f32 = 8.0;
 
 #[derive(Default)]
 pub(crate) struct Actions {
+    pub(crate) home: bool,
     pub(crate) browse: bool,
     pub(crate) focus: Option<usize>,
     pub(crate) close: Option<usize>,
@@ -19,10 +23,12 @@ pub(crate) struct Actions {
 pub(crate) fn show<'a>(
     ui: &mut Ui,
     bar: Rect,
-    tabs: impl Iterator<Item = (&'a str, &'a str, bool)>,
+    tabs: impl ExactSizeIterator<Item = (&'a str, &'a str, bool)>,
     projects_visible: bool,
+    home_visible: bool,
 ) -> Actions {
     let mut actions = Actions::default();
+    let key_target = ui.input_mut(|input| numbered_tab(&mut input.events, tabs.len()));
     ui.painter().rect_filled(bar, 0.0, BACKGROUND);
     ui.painter()
         .hline(bar.x_range(), bar.bottom(), Stroke::new(1.0, BORDER));
@@ -35,16 +41,23 @@ pub(crate) fn show<'a>(
         )
     });
     let controls_width = if fullscreen { 0.0 } else { 3.0 * CONTROL_WIDTH };
-    let add = Rect::from_min_size(bar.min + vec2(6.0, 3.0), vec2(34.0, HEIGHT - 6.0));
-    actions.browse = button(ui, add, "+", "Browse projects").clicked();
-
+    let home = Rect::from_min_size(bar.min + vec2(1.0, 3.0), vec2(97.0, TAB_HEIGHT));
+    actions.home = home_tab(ui, home, home_visible);
     let tab_area = Rect::from_min_max(
-        pos2(add.right() + 5.0, bar.top() + 4.0),
+        pos2(home.right(), home.top()),
         pos2(
-            bar.right() - controls_width - if fullscreen { 8.0 } else { 74.0 },
-            bar.bottom() - 1.0,
+            bar.right()
+                - controls_width
+                - ADD_WIDTH
+                - 2.0 * ADD_GAP
+                - if fullscreen { 0.0 } else { 64.0 },
+            home.bottom(),
         ),
     );
+    let scroll_selection = ui.scope_id().with("window-tab-scroll-selection");
+    if !projects_visible {
+        ui.data_mut(|data| data.remove::<usize>(scroll_selection));
+    }
     let tab_width = ui
         .scope_builder(UiBuilder::new().max_rect(tab_area), |ui| {
             ui.set_clip_rect(ui.clip_rect().intersect(tab_area));
@@ -54,7 +67,7 @@ pub(crate) fn show<'a>(
                 .auto_shrink([true, false])
                 .show(ui, |ui| {
                     ui.horizontal(|ui| {
-                        ui.spacing_mut().item_spacing.x = 3.0;
+                        ui.spacing_mut().item_spacing.x = 0.0;
                         for (index, (name, host, selected)) in tabs.enumerate() {
                             let active = selected && projects_visible;
                             let title = ui.painter().layout_no_wrap(
@@ -64,7 +77,7 @@ pub(crate) fn show<'a>(
                             );
                             let width = (title.size().x + 53.0).clamp(106.0, 207.0);
                             let (tab, _) =
-                                ui.allocate_exact_size(vec2(width, HEIGHT - 5.0), Sense::hover());
+                                ui.allocate_exact_size(vec2(width, TAB_HEIGHT), Sense::hover());
                             let close_rect = Rect::from_min_size(
                                 tab.right_top() - vec2(27.0, 0.0),
                                 vec2(27.0, tab.height()),
@@ -78,22 +91,24 @@ pub(crate) fn show<'a>(
                             select.widget_info(|| {
                                 egui::WidgetInfo::labeled(egui::Role::Button, true, name)
                             });
-                            if active || select.hovered() || select.has_focus() {
-                                ui.painter()
-                                    .rect_filled(tab, 0.0, Color32::from_rgb(38, 36, 44));
-                            }
-                            if active {
-                                ui.painter().hline(
-                                    tab.x_range(),
-                                    tab.bottom(),
-                                    Stroke::new(2.0, SIDEBAR_ACCENT),
-                                );
-                            }
+                            tab_surface(ui, tab, active, select.hovered() || select.has_focus());
                             let text_origin = label.left_center() + vec2(10.0, -7.0);
                             ui.painter()
                                 .with_clip_rect(label.shrink2(vec2(4.0, 0.0)))
                                 .galley(text_origin, title, SIDEBAR_TEXT);
-                            let select = select.on_hover_text(format!("{name} · {host}"));
+                            if active
+                                && ui.data(|data| data.get_temp::<usize>(scroll_selection))
+                                    != Some(index)
+                            {
+                                ui.scroll_to_rect(tab, Some(Align::Center));
+                                ui.data_mut(|data| data.insert_temp(scroll_selection, index));
+                            }
+                            let shortcut = if index < 8 {
+                                format!(" · Alt+{}", index + 2)
+                            } else {
+                                String::new()
+                            };
+                            let select = select.on_hover_text(format!("{name} · {host}{shortcut}"));
                             if select.clicked() {
                                 actions.focus = Some(index);
                             }
@@ -110,12 +125,20 @@ pub(crate) fn show<'a>(
         })
         .inner;
 
+    let add = Rect::from_min_size(
+        pos2(
+            tab_area.left() + tab_width.min(tab_area.width()) + ADD_GAP,
+            bar.top() + 5.0,
+        ),
+        vec2(ADD_WIDTH, HEIGHT - 10.0),
+    );
+    actions.browse = button(ui, add, "+", "Browse projects").clicked();
+    ui.painter()
+        .rect_stroke(add, 0.0, Stroke::new(1.0, BORDER), StrokeKind::Inside);
+
     if !fullscreen {
         let drag = Rect::from_min_max(
-            pos2(
-                tab_area.left() + tab_width.min(tab_area.width()),
-                bar.top() + 4.0,
-            ),
+            pos2(add.right() + ADD_GAP, bar.top() + 4.0),
             pos2(bar.right() - controls_width, bar.bottom()),
         );
         let response = ui.interact(
@@ -162,7 +185,106 @@ pub(crate) fn show<'a>(
             }
         }
     }
+    if let Some(number) = key_target {
+        actions.home = number == 0;
+        actions.focus = number.checked_sub(1);
+    }
     actions
+}
+
+fn numbered_tab(events: &mut Vec<Event>, project_count: usize) -> Option<usize> {
+    const DIGITS: [Key; 9] = [
+        Key::Num1,
+        Key::Num2,
+        Key::Num3,
+        Key::Num4,
+        Key::Num5,
+        Key::Num6,
+        Key::Num7,
+        Key::Num8,
+        Key::Num9,
+    ];
+    let mut target = None;
+    let mut typed_digit = None;
+    events.retain(|event| {
+        let previous = typed_digit.take();
+        if let Event::Key {
+            key,
+            modifiers,
+            pressed: true,
+            repeat,
+            ..
+        } = event
+            && modifiers.matches_exact(Modifiers::ALT)
+            && let Some(index) = DIGITS.iter().position(|digit| digit == key)
+        {
+            typed_digit = Some(key.name());
+            if !repeat && index <= project_count {
+                target = Some(index);
+            }
+            return false;
+        }
+        !matches!(event, Event::Text(text) if Some(text.as_str()) == previous)
+    });
+    target
+}
+
+fn tab_surface(ui: &Ui, rect: Rect, active: bool, highlighted: bool) {
+    if active || highlighted {
+        ui.painter().rect_filled(
+            rect,
+            0.0,
+            if active {
+                Color32::from_rgb(38, 36, 44)
+            } else {
+                Color32::from_rgb(31, 29, 36)
+            },
+        );
+    }
+    ui.painter()
+        .vline(rect.right(), rect.y_range(), Stroke::new(1.0, BORDER));
+    if active {
+        ui.painter().hline(
+            rect.x_range(),
+            rect.top() + 1.0,
+            Stroke::new(2.0, SIDEBAR_ACCENT),
+        );
+    }
+}
+
+fn home_tab(ui: &mut Ui, rect: Rect, active: bool) -> bool {
+    let response = ui.interact(rect, ui.scope_id().with("pinned-home-tab"), Sense::click());
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, "Home"));
+    tab_surface(ui, rect, active, response.hovered() || response.has_focus());
+
+    let ink = if active { SIDEBAR_TEXT } else { SIDEBAR_MUTED };
+    let icon = rect.left_center() + vec2(19.0, 0.0);
+    let stroke = Stroke::new(1.4, ink);
+    ui.painter().add(egui::Shape::line(
+        vec![
+            icon + vec2(-7.0, 0.0),
+            icon + vec2(0.0, -6.0),
+            icon + vec2(7.0, 0.0),
+        ],
+        stroke,
+    ));
+    ui.painter().add(egui::Shape::line(
+        vec![
+            icon + vec2(-5.0, -1.0),
+            icon + vec2(-5.0, 6.0),
+            icon + vec2(5.0, 6.0),
+            icon + vec2(5.0, -1.0),
+        ],
+        stroke,
+    ));
+    ui.painter().text(
+        rect.left_center() + vec2(34.0, 0.0),
+        Align2::LEFT_CENTER,
+        "Home",
+        FontId::proportional(14.0),
+        ink,
+    );
+    response.on_hover_text("Home · Alt+1").clicked()
 }
 
 #[derive(Clone, Copy)]
