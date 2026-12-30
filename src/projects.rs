@@ -132,6 +132,8 @@ struct Attachment {
     id: String,
     name: String,
     size: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    thumbnail: Option<String>,
 }
 
 impl Attachment {
@@ -186,6 +188,8 @@ struct Media {
     name: String,
     mime: Option<String>,
     #[serde(default)]
+    thumbnail: Option<String>,
+    #[serde(default)]
     worker: bool,
 }
 
@@ -225,6 +229,50 @@ impl ProjectLink {
     }
 }
 
+#[derive(Default)]
+struct PromptSuggestion {
+    finished: bool,
+    stream: Option<Stream>,
+    hint: String,
+}
+
+fn suggestion_context(messages: &[Message]) -> Vec<Value> {
+    let mut context = Vec::with_capacity(6);
+    let mut last_role = "";
+    for row in messages.iter().rev() {
+        let role = row.role.as_str();
+        if context.is_empty() && role == "error" {
+            break;
+        }
+        if row.text.trim().is_empty() || !matches!(role, "user" | "assistant") {
+            continue;
+        }
+        if role == "assistant" && (last_role == "assistant" || row.status == "running") {
+            continue;
+        }
+        if context.is_empty() && role != "assistant" {
+            break;
+        }
+        let limit = if role == "assistant" { 1200 } else { 600 };
+        let offset = row
+            .text
+            .char_indices()
+            .rev()
+            .nth(limit - 1)
+            .map_or(0, |(index, _)| index);
+        context.push(json!({"role":role, "text":&row.text[offset..]}));
+        if context.len() == 6 {
+            break;
+        }
+        last_role = role;
+    }
+    if !context.iter().any(|row| row["role"] == "user") {
+        context.clear();
+    }
+    context.reverse();
+    context
+}
+
 struct Chat {
     selected: Selection,
     stream: Option<Stream>,
@@ -247,15 +295,16 @@ struct Chat {
     error: Option<String>,
     retry_at: Instant,
     seq: u64,
-    pending: Option<(u64, String, Vec<Attachment>)>,
-    attempt: Option<(String, bool, Vec<Attachment>, String)>,
+    pending: Option<(u64, String, Vec<String>)>,
+    attempt: Option<(String, bool, Vec<String>, String)>,
     attachment_dir: Option<PathBuf>,
-    choosing_model: bool,
     pick_files: bool,
     viewer_wait: Option<(String, Instant)>,
     inventory_requested: bool,
     jump_to_latest: bool,
     image: Option<(String, egui::TextureHandle)>,
+    thumbnails: HashMap<String, Option<egui::TextureHandle>>,
+    suggestion: PromptSuggestion,
     image_request: Option<(u64, String)>,
     image_work: Option<std::sync::mpsc::Receiver<Result<(String, egui::ColorImage), String>>>,
 }
@@ -287,12 +336,13 @@ impl Chat {
             pending: None,
             attempt: None,
             attachment_dir,
-            choosing_model: false,
             pick_files: false,
             viewer_wait: None,
             inventory_requested: false,
             jump_to_latest: false,
             image: None,
+            thumbnails: HashMap::new(),
+            suggestion: PromptSuggestion::default(),
             image_request: None,
             image_work: None,
         }
@@ -370,14 +420,19 @@ impl Chat {
                 Some("An attachment is unavailable. Remove it and select it again.".into());
             return;
         };
+        let ids: Vec<_> = draft
+            .attachments
+            .iter()
+            .map(|file| file.id.clone())
+            .collect();
         if !self.attempt.as_ref().is_some_and(|(text, mode, files, _)| {
-            text == &draft.text && *mode == steer && files == &draft.attachments
+            text == &draft.text && *mode == steer && files == &ids
         }) {
             let Some(id) = new_id() else {
                 self.error = Some("Couldn’t generate a message ID.".into());
                 return;
             };
-            self.attempt = Some((draft.text.clone(), steer, draft.attachments.clone(), id));
+            self.attempt = Some((draft.text.clone(), steer, ids.clone(), id));
         }
         let id = &self.attempt.as_ref().unwrap().3;
         self.seq += 1;
@@ -397,7 +452,7 @@ impl Chat {
             .is_some_and(|stream| stream.send_files(&request, &files))
         {
             self.error = None;
-            self.pending = Some((self.seq, draft.text.clone(), draft.attachments.clone()));
+            self.pending = Some((self.seq, draft.text.clone(), ids));
         } else {
             self.error = Some("Chat connection is busy or reconnecting. Try again.".into());
         }
@@ -411,6 +466,7 @@ impl Chat {
         self.running = false;
         self.turn = None;
         self.joined = false;
+        self.suggestion = PromptSuggestion::default();
         self.last_join_frame = None;
         self.replay_started = false;
         self.inventory_requested = false;
@@ -516,6 +572,72 @@ impl Chat {
         }
     }
 
+    fn poll_suggestion(&mut self, draft: &Draft) {
+        if !self.joined
+            || self.running
+            || !self.queue.is_empty()
+            || self.pending.is_some()
+            || !draft.text.is_empty()
+            || !draft.attachments.is_empty()
+        {
+            self.suggestion = PromptSuggestion::default();
+            return;
+        }
+        if let Some(stream) = &mut self.suggestion.stream {
+            match stream.read() {
+                Ok(None) => return,
+                Ok(Some(response)) => {
+                    if let Some(text) = response["suggestion"].as_str()
+                        && text.chars().count() <= 180
+                    {
+                        self.suggestion.hint =
+                            text.split_whitespace().collect::<Vec<_>>().join(" ");
+                    }
+                }
+                Err(()) => {}
+            }
+            self.suggestion.stream = None;
+        }
+        if !self.suggestion.finished || self.models_stream.is_some() {
+            return;
+        }
+        self.suggestion.finished = false;
+        let rows = suggestion_context(&self.messages);
+        if rows.is_empty() {
+            return;
+        }
+        let Some(model) = self
+            .models
+            .iter()
+            .find(|m| {
+                m.id.split(['-', '.'])
+                    .any(|segment| matches!(segment, "mini" | "luna"))
+            })
+            .or_else(|| self.model(""))
+            .or_else(|| self.models.first())
+        else {
+            return;
+        };
+        let effort = ["minimal", "low", "none"]
+            .into_iter()
+            .find(|effort| model.efforts.iter().any(|entry| entry == effort))
+            .or(model.effort.as_deref());
+        self.suggestion.stream = Stream::open(
+            &self.selected.host,
+            json!({
+                "mode":"suggest", "root":self.selected.project.root, "rows":rows,
+                "model":model.id, "effort":effort,
+            }),
+        );
+    }
+
+    fn use_suggestion(&mut self, draft: &mut Draft) {
+        if draft.text.is_empty() && draft.attachments.is_empty() && !self.running {
+            draft.text = std::mem::take(&mut self.suggestion.hint);
+        }
+        self.suggestion = PromptSuggestion::default();
+    }
+
     fn event(&mut self, draft: &mut Draft, event: Value) {
         match event["type"].as_str() {
             Some("rows" | "history") => {
@@ -537,9 +659,15 @@ impl Chat {
                 }
             }
             Some("state") => {
+                let was_running = self.running;
                 self.running = event["running"].as_bool().unwrap_or(false);
                 self.turn = event["turn"].as_str().map(str::to_owned);
                 self.queue = serde_json::from_value(event["queue"].clone()).unwrap_or_default();
+                if self.running || !self.queue.is_empty() {
+                    self.suggestion = PromptSuggestion::default();
+                } else if was_running {
+                    self.suggestion.finished = true;
+                }
             }
             Some("tool") => self.accept_tool(draft, &event),
             Some("desktop-open") => {
@@ -584,10 +712,13 @@ impl Chat {
                         if draft.text == text {
                             draft.text.clear();
                         }
-                        draft.attachments.retain(|file| !files.contains(file));
-                        for file in &files {
-                            self.remove_local_attachment(file);
-                        }
+                        draft.attachments.retain(|file| {
+                            let accepted = files.contains(&file.id);
+                            if accepted {
+                                self.remove_local_attachment(file);
+                            }
+                            !accepted
+                        });
                     }
                     self.attempt = None;
                 }
@@ -687,9 +818,10 @@ impl Projects {
 
     pub fn begin_composer_frame(&mut self, activity: &AndroidApp) {
         self.composer_rect = None;
-        if let Ok(Some(result)) = self.composer.take_attachments(activity)
-            && let Ok(picked) = serde_json::from_str::<PickedAttachments>(&result)
-        {
+        while let Ok(Some(result)) = self.composer.take_attachments(activity) {
+            let Ok(picked) = serde_json::from_str::<PickedAttachments>(&result) else {
+                continue;
+            };
             if !picked.files.is_empty() {
                 self.saved
                     .drafts
@@ -713,6 +845,20 @@ impl Projects {
                 self.save();
             }
         }
+        if let Ok(Some(action)) = self.composer.take_hint_action(activity)
+            && let Some((key, action)) = action.split_once('\n')
+            && let Some(chat) = &mut self.chat
+            && chat.selected.key() == key
+            && !chat.suggestion.hint.is_empty()
+        {
+            if action == "accept" {
+                let draft = self.saved.drafts.entry(key.to_owned()).or_default();
+                chat.use_suggestion(draft);
+                self.save();
+            } else {
+                chat.suggestion = PromptSuggestion::default();
+            }
+        }
     }
 
     pub fn finish_composer_frame(&mut self, ctx: &egui::Context, activity: &AndroidApp) {
@@ -729,6 +875,7 @@ impl Projects {
                 activity,
                 &key,
                 text,
+                &chat.suggestion.hint,
                 rect,
                 ctx.pixels_per_point(),
                 font_size,
@@ -767,8 +914,9 @@ impl Projects {
         if let Some(chat) = &mut self.chat {
             let link = ProjectLink::from_host(servers, network, &chat.selected.host);
             let draft = self.saved.drafts.entry(chat.selected.key()).or_default();
-            let before = draft.clone();
+            let before = (draft.text.len(), draft.attachments.len());
             chat.poll(draft, link);
+            chat.poll_suggestion(draft);
             if let Some(result) = chat
                 .image_work
                 .as_ref()
@@ -786,7 +934,7 @@ impl Projects {
                 }
             }
             ctx.request_repaint_after(Duration::from_millis(if chat.running { 55 } else { 300 }));
-            if *draft != before {
+            if (draft.text.len(), draft.attachments.len()) != before {
                 self.save();
             }
         }
@@ -801,7 +949,7 @@ impl Projects {
         desktops: &mut desktops::Desktops,
         hosts: &[(String, String)],
     ) {
-        let header_height = if self.chat.is_some() { 54.0 } else { 49.0 };
+        let header_height = if self.chat.is_some() { 50.0 } else { 49.0 };
         let header = Rect::from_min_size(safe.min, vec2(safe.width(), header_height));
         ui.painter()
             .rect_filled(header, 0.0, Color32::from_rgb(22, 22, 27));
@@ -812,8 +960,7 @@ impl Projects {
         );
         if self.chat.is_some() {
             let navigation =
-                Rect::from_min_size(header.left_center() + vec2(10.0, -21.0), vec2(80.0, 42.0));
-            outline_pill(ui, navigation);
+                Rect::from_min_size(header.left_center() + vec2(5.0, -21.0), vec2(80.0, 42.0));
             ui.painter().vline(
                 navigation.center().x,
                 navigation.center().y - 12.0..=navigation.center().y + 12.0,
@@ -842,14 +989,21 @@ impl Projects {
             let key = chat.selected.key();
             let text_height = self.composer.text_height(&key, ui.ctx().pixels_per_point());
             let draft = self.saved.drafts.entry(key).or_default();
-            let before = draft.clone();
+            let before = (
+                draft.model.clone(),
+                draft.effort.clone(),
+                draft.desktop.clone(),
+                draft.permission,
+                draft.attachments.len(),
+                draft.text.len(),
+            );
             let width = (safe.width() * 0.32).clamp(82.0, 142.0);
             let selector = Rect::from_min_size(
-                header.right_center() - vec2(width + 10.0, 20.0),
-                vec2(width, 40.0),
+                header.right_center() - vec2(width + 8.0, 17.0),
+                vec2(width, 34.0),
             );
             let title = Rect::from_min_max(
-                header.min + vec2(98.0, 0.0),
+                header.min + vec2(91.0, 0.0),
                 pos2(selector.left() - 6.0, header.bottom()),
             );
             project_identity(ui, title, chat);
@@ -876,7 +1030,15 @@ impl Projects {
             {
                 *covered = true;
             }
-            if *draft != before {
+            if (
+                draft.model.clone(),
+                draft.effort.clone(),
+                draft.desktop.clone(),
+                draft.permission,
+                draft.attachments.len(),
+                draft.text.len(),
+            ) != before
+            {
                 self.save();
             }
         } else {
@@ -1038,15 +1200,6 @@ impl Projects {
     }
 }
 
-fn outline_pill(ui: &Ui, rect: Rect) {
-    ui.painter().rect_stroke(
-        rect,
-        rect.height() / 2.0,
-        Stroke::new(1.0, Color32::from_gray(57)),
-        egui::StrokeKind::Inside,
-    );
-}
-
 fn header_navigation(ui: &mut Ui, rect: Rect, icon: NavigationIcon, label: &str) -> bool {
     let response = ui.interact(rect, ui.scope_id().with(label), egui::Sense::click());
     response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), label));
@@ -1061,17 +1214,6 @@ fn header_navigation(ui: &mut Ui, rect: Rect, icon: NavigationIcon, label: &str)
 
 fn project_identity(ui: &mut Ui, title: Rect, chat: &Chat) {
     let (status, detail, busy) = chat_status(chat);
-    ui.put(
-        Rect::from_min_size(title.min + vec2(0.0, 7.0), vec2(title.width(), 21.0)),
-        egui::Label::new(
-            RichText::new(&chat.selected.project.name)
-                .size(16.0)
-                .strong(),
-        )
-        .halign(Align::Min)
-        .truncate(),
-    )
-    .on_hover_text(&chat.selected.project.name);
     let dot_color = if status == "Ready" {
         Color32::from_rgb(121, 180, 143)
     } else if busy {
@@ -1079,37 +1221,52 @@ fn project_identity(ui: &mut Ui, title: Rect, chat: &Chat) {
     } else {
         Color32::from_gray(116)
     };
-    let subtitle = Rect::from_min_size(title.min + vec2(0.0, 28.0), vec2(title.width(), 17.0));
+    let name = &chat.selected.project.name;
+    let name_rect = Rect::from_min_size(title.min + vec2(0.0, 5.0), vec2(title.width(), 22.0));
+    let subtitle = Rect::from_min_size(title.min + vec2(0.0, 27.0), vec2(title.width(), 17.0));
+    let subtitle_rect = Rect::from_min_max(subtitle.min + vec2(10.0, 0.0), subtitle.max);
     ui.painter()
-        .circle_filled(subtitle.left_center() + vec2(4.0, 0.0), 3.5, dot_color);
+        .circle_filled(subtitle.left_center() + vec2(3.0, 0.0), 3.0, dot_color);
+    paint_header_label(ui, name_rect, name, 16.0, ui.visuals().strong_text_color());
     let label = format!("Codex · {}", chat.selected.label);
-    let text_rect = Rect::from_min_max(subtitle.min + vec2(11.0, 0.0), subtitle.max);
-    let font_size = 10.5;
+    let font_size = 10.0;
+    let color = ui.visuals().weak_text_color();
     let full_width = ui
         .painter()
-        .layout_no_wrap(
-            label.clone(),
-            egui::FontId::proportional(font_size),
-            ui.visuals().weak_text_color(),
-        )
+        .layout_no_wrap(label.clone(), egui::FontId::proportional(font_size), color)
         .size()
         .x;
-    let visible_label = if full_width <= text_rect.width() {
+    let visible_label = if full_width <= subtitle_rect.width() {
         &label
     } else {
         &chat.selected.label
     };
-    ui.put(
-        text_rect,
-        egui::Label::new(RichText::new(visible_label).size(font_size).weak())
-            .halign(Align::Min)
-            .truncate(),
+    paint_header_label(ui, subtitle_rect, visible_label, font_size, color);
+    ui.interact(
+        title,
+        ui.scope_id().with("project-identity"),
+        egui::Sense::hover(),
     )
-    .on_hover_text(if detail.is_empty() {
-        format!("{label} · {status}")
-    } else {
-        format!("{label} · {status}\n{detail}")
-    });
+    .on_hover_text(format!("{name}\n{label} · {status}\n{detail}"));
+}
+
+fn paint_header_label(ui: &Ui, rect: Rect, label: &str, size: f32, color: Color32) {
+    let mut job = egui::text::LayoutJob::simple_singleline(
+        label.to_owned(),
+        egui::FontId::proportional(size),
+        color,
+    );
+    job.wrap.max_width = rect.width().max(1.0);
+    job.wrap.max_rows = 1;
+    let painter = ui.painter().with_clip_rect(ui.clip_rect().intersect(rect));
+    let galley = painter.layout_job(job);
+    painter.galley(
+        egui::Align2::LEFT_CENTER
+            .align_size_within_rect(galley.size(), rect)
+            .min,
+        galley,
+        color,
+    );
 }
 
 fn desktop_selector(
@@ -1146,10 +1303,14 @@ fn desktop_selector(
         )
     });
     if button.hovered() || button.has_focus() {
-        ui.painter()
-            .rect_filled(rect, rect.height() / 2.0, Color32::from_gray(40));
+        ui.painter().rect_filled(rect, 0.0, Color32::from_gray(40));
     }
-    outline_pill(ui, rect);
+    ui.painter().rect_stroke(
+        rect,
+        0.0,
+        Stroke::new(1.0, Color32::from_gray(64)),
+        egui::StrokeKind::Inside,
+    );
     let stroke = Stroke::new(1.35, SIDEBAR_ACCENT);
     let monitor = Rect::from_center_size(rect.left_center() + vec2(12.0, -2.0), vec2(12.0, 9.0));
     ui.painter()
@@ -1184,6 +1345,7 @@ fn desktop_selector(
         .align(egui::RectAlign::BOTTOM_END)
         .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
         .width(180.0)
+        .frame(square_popup_frame(ui))
         .show(|ui| {
             ui.add_enabled_ui(chat.tool.is_none(), |ui| {
                 let max_height = (ui.ctx().content_rect().height() / 3.0).min(210.0);
@@ -1274,8 +1436,23 @@ fn chat_view(
     let bounds = ui.max_rect();
     let (status, detail, busy) = chat_status(chat);
     let bar = bounds.shrink2(vec2(12.0, 0.0));
-    let editor_height =
-        (text_height + 14.0).clamp(46.0, (bounds.height() * 0.32).clamp(46.0, 120.0));
+    let hint = nonempty(&chat.suggestion.hint)
+        .filter(|_| draft.text.is_empty() && draft.attachments.is_empty() && !chat.running);
+    let hint_height = hint.map_or(0.0, |hint| {
+        let font = egui::TextStyle::Body.resolve(ui.style());
+        ui.painter()
+            .layout(
+                hint.to_owned(),
+                font,
+                Color32::WHITE,
+                (bar.width() - 36.0).max(1.0),
+            )
+            .size()
+            .y
+    });
+    let editor_height = (text_height.max(hint_height) + 14.0)
+        .clamp(46.0, (bounds.height() * 0.32).clamp(46.0, 120.0));
+    let show_suggestion = hint.is_some();
     let toolbar_height = 40.0;
     let show_turn_actions = chat.running || !chat.queue.is_empty();
     let bottom = bounds.bottom() - 6.0;
@@ -1286,7 +1463,9 @@ fn chat_view(
         30.0 + gap
     };
     let actions_height = if show_turn_actions { 28.0 + gap } else { 0.0 };
-    let composer_height = editor_height + toolbar_height + 16.0 + 2.0 * gap + attachments_height;
+    let suggestion_height = if show_suggestion { 24.0 + gap } else { 0.0 };
+    let composer_height =
+        editor_height + toolbar_height + 16.0 + 2.0 * gap + attachments_height + suggestion_height;
     let composer_top = (bottom - composer_height).max(bar.top());
     let history = Rect::from_min_max(
         pos2(bar.left(), bar.top() + 4.0),
@@ -1464,6 +1643,31 @@ fn chat_view(
                     if ui.is_enabled() && chat.image.is_none() {
                         *composer_rect = Some((editor.shrink2(vec2(8.0, 5.0)), false));
                     }
+                    if show_suggestion {
+                        ui.horizontal(|ui| {
+                            ui.set_min_height(24.0);
+                            let accept = Button::new(
+                                RichText::new("Use suggestion")
+                                    .small()
+                                    .color(SIDEBAR_ACCENT),
+                            )
+                            .frame(false);
+                            if ui
+                                .add_sized([88.0, 24.0], accept)
+                                .on_hover_text("Use suggestion · Tab")
+                                .clicked()
+                            {
+                                chat.use_suggestion(draft);
+                            }
+                            if ui
+                                .add_sized([28.0, 24.0], Button::new("×").frame(false))
+                                .on_hover_text("Dismiss suggestion · Esc")
+                                .clicked()
+                            {
+                                chat.suggestion = PromptSuggestion::default();
+                            }
+                        });
+                    }
                     ui.horizontal(|ui| {
                         ui.set_min_height(toolbar_height);
                         let room = ui.available_width();
@@ -1511,7 +1715,7 @@ fn chat_view(
                         let permissions_open = composer_popup(
                             &permissions,
                             ui,
-                            room.min(255.0),
+                            room.min(178.0),
                             egui::RectAlign::TOP_START,
                             bar.top(),
                             |ui| composer_permissions(ui, &mut draft.permission),
@@ -1573,7 +1777,7 @@ fn chat_view(
     );
 }
 
-fn draft_attachments(ui: &mut Ui, chat: &Chat, draft: &mut Draft) {
+fn draft_attachments(ui: &mut Ui, chat: &mut Chat, draft: &mut Draft) {
     let mut remove = None;
     egui::ScrollArea::horizontal()
         .id_salt("draft-attachments")
@@ -1586,6 +1790,15 @@ fn draft_attachments(ui: &mut Ui, chat: &Chat, draft: &mut Draft) {
                         .fill(Color32::from_gray(40))
                         .inner_margin(egui::Margin::symmetric(5, 1))
                         .show(ui, |ui| {
+                            if let Some(preview) = &file.thumbnail {
+                                attachment_thumbnail(
+                                    ui,
+                                    &mut chat.thumbnails,
+                                    &file.id,
+                                    preview,
+                                    24.0,
+                                );
+                            }
                             ui.add(egui::Label::new(&file.name).truncate());
                             if ui
                                 .add_enabled(chat.pending.is_none(), Button::new("×").small())
@@ -1600,6 +1813,46 @@ fn draft_attachments(ui: &mut Ui, chat: &Chat, draft: &mut Draft) {
         });
     if let Some(index) = remove {
         chat.remove_local_attachment(&draft.attachments.remove(index));
+    }
+}
+
+fn attachment_thumbnail(
+    ui: &mut Ui,
+    cache: &mut HashMap<String, Option<egui::TextureHandle>>,
+    id: &str,
+    encoded: &str,
+    size: f32,
+) {
+    let (rect, _) = ui.allocate_exact_size(vec2(size, size), egui::Sense::hover());
+    if !ui.is_rect_visible(rect) {
+        return;
+    }
+    if cache.len() >= 128 && !cache.contains_key(id) {
+        cache.clear();
+    }
+    let texture = cache.entry(id.to_owned()).or_insert_with(|| {
+        if encoded.len() > 48 * 1024 {
+            return None;
+        }
+        decode_image_limited(encoded, 144, 512 * 1024, 144)
+            .ok()
+            .map(|image| {
+                ui.ctx().load_texture(
+                    format!("attachment-{id}"),
+                    image,
+                    egui::TextureOptions::LINEAR,
+                )
+            })
+    });
+    if let Some(texture) = texture {
+        let fitted = texture.resolution_vec2() * (size / texture.resolution_vec2().max_elem());
+        let bounds = Rect::from_center_size(rect.center(), fitted);
+        ui.painter().image(
+            texture.id(),
+            bounds,
+            Rect::from_min_max(egui::Pos2::ZERO, pos2(1.0, 1.0)),
+            Color32::WHITE,
+        );
     }
 }
 
@@ -1742,6 +1995,9 @@ fn render_visible_messages(
         ui.push_id(egui::Id::unique(&row.id), |ui| {
             message_row(ui, row, &mut chat.markdown);
             for file in row.files.iter().flatten() {
+                if let Some(thumbnail) = &file.thumbnail {
+                    attachment_thumbnail(ui, &mut chat.thumbnails, &file.id, thumbnail, 112.0);
+                }
                 if file.worker
                     && file
                         .mime
@@ -1834,7 +2090,7 @@ fn composer_models(
     top: f32,
 ) -> bool {
     let model_label = nonempty(&draft.model).unwrap_or("Default");
-    let short_label = model_label.strip_prefix("gpt-").unwrap_or(model_label);
+    let short_label = short_model_label(model_label);
     let effort = nonempty(&draft.effort).or_else(|| {
         chat.model(&draft.model)
             .and_then(|model| model.effort.as_deref())
@@ -1858,10 +2114,7 @@ fn composer_models(
         button.rect.right_center() - vec2(9.0, 0.0),
         ui.visuals().weak_text_color(),
     );
-    if button.clicked() {
-        chat.choosing_model = false;
-    }
-    let menu_width = ui.clip_rect().width().min(224.0);
+    let menu_width = (ui.clip_rect().width() - 24.0).clamp(116.0, 206.0);
     composer_popup(
         &button,
         ui,
@@ -1869,48 +2122,72 @@ fn composer_models(
         egui::RectAlign::TOP_END,
         top,
         |ui| {
-            if chat.choosing_model {
-                if ui.small_button("‹ Reasoning").clicked() {
-                    chat.choosing_model = false;
-                }
-                ui.strong("Model");
-                if menu_choice(ui, "Default model", None, draft.model.is_empty()) {
-                    draft.model.clear();
-                    draft.effort.clear();
-                    chat.choosing_model = false;
-                }
-                for model in &chat.models {
-                    if menu_choice(ui, &model.id, None, draft.model == model.id) {
-                        draft.model.clone_from(&model.id);
-                        draft.effort = model.effort.clone().unwrap_or_default();
-                        chat.choosing_model = false;
-                    }
-                }
-                if chat.models_stream.is_some() {
-                    ui.spinner();
-                } else if chat.models.is_empty() || chat.models_error.is_some() {
-                    ui.label(chat.models_error.as_deref().unwrap_or(if chat.joined {
+            ui.strong("Model");
+            let column_width = (ui.available_width() - ui.spacing().item_spacing.x) * 0.5;
+            egui::ScrollArea::horizontal()
+                .id_salt("model-choices")
+                .max_height(34.0)
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        for model in chat.models.iter().map(Some).chain(std::iter::once(None)) {
+                            let id = model.map_or("", |model| &model.id);
+                            let label =
+                                model.map_or("Default", |model| short_model_label(&model.id));
+                            let selected = draft.model == id;
+                            if menu_choice(ui, label, column_width, selected, None) && !selected {
+                                draft.model = id.into();
+                                draft.effort = model
+                                    .and_then(|model| model.effort.clone())
+                                    .unwrap_or_default();
+                            }
+                        }
+                    });
+                });
+            if chat.models_stream.is_some() {
+                ui.add(egui::Spinner::new().size(12.0));
+            } else if chat.models.is_empty() || chat.models_error.is_some() {
+                let detail = chat.models_error.clone().unwrap_or_else(|| {
+                    if chat.joined {
                         "No models returned by the host."
                     } else {
                         "Connect to Codex to load models."
-                    }));
-                    if ui.add_enabled(chat.joined, Button::new("Retry")).clicked() {
+                    }
+                    .into()
+                });
+                ui.horizontal(|ui| {
+                    if ui
+                        .add_enabled(chat.joined, Button::new("Retry").small().corner_radius(0))
+                        .clicked()
+                    {
                         chat.refresh_models();
                     }
-                }
-                return;
+                    ui.add(egui::Label::new(RichText::new(&detail).weak().small()).truncate())
+                        .on_hover_text(detail);
+                });
             }
+            ui.separator();
             ui.strong("Reasoning");
             let model = chat.model(&draft.model);
             if let Some(model) = model.filter(|model| !model.efforts.is_empty()) {
-                for effort in &model.efforts {
-                    let selected = draft.effort == *effort
-                        || (draft.effort.is_empty() && model.effort.as_ref() == Some(effort));
-                    if menu_choice(ui, &reasoning_label(effort), None, selected) {
-                        draft.model.clone_from(&model.id);
-                        draft.effort.clone_from(effort);
-                        ui.close();
-                    }
+                for row in model.efforts.chunks(2) {
+                    ui.horizontal(|ui| {
+                        for effort in row {
+                            let selected = draft.effort == *effort
+                                || (draft.effort.is_empty()
+                                    && model.effort.as_ref() == Some(effort));
+                            if menu_choice(
+                                ui,
+                                &reasoning_label(effort),
+                                column_width,
+                                selected,
+                                None,
+                            ) {
+                                draft.model.clone_from(&model.id);
+                                draft.effort.clone_from(effort);
+                                ui.close();
+                            }
+                        }
+                    });
                 }
             } else {
                 ui.weak(if model.is_some() {
@@ -1919,23 +2196,20 @@ fn composer_models(
                     "Choose a model to see its reasoning options."
                 });
             }
-            ui.separator();
-            if menu_choice(
-                ui,
-                "Change model",
-                Some(model_label_for_menu(draft, chat)),
-                false,
-            ) {
-                chat.choosing_model = true;
-            }
         },
     )
 }
 
-fn model_label_for_menu<'a>(draft: &'a Draft, chat: &'a Chat) -> &'a str {
-    nonempty(&draft.model)
-        .or_else(|| chat.model("").map(|model| model.id.as_str()))
-        .unwrap_or("Default model")
+fn short_model_label(label: &str) -> &str {
+    label.strip_prefix("gpt-").unwrap_or(label)
+}
+
+fn square_popup_frame(ui: &Ui) -> Frame {
+    Frame::popup(ui.style())
+        .corner_radius(0)
+        .inner_margin(8)
+        .fill(Color32::from_rgb(28, 28, 32))
+        .stroke(Stroke::new(1.0, Color32::from_gray(62)))
 }
 
 fn composer_popup(
@@ -1946,13 +2220,14 @@ fn composer_popup(
     top: f32,
     content: impl FnOnce(&mut Ui),
 ) -> bool {
-    let frame = Frame::popup(ui.style())
-        .corner_radius(14)
-        .inner_margin(8)
-        .fill(Color32::from_rgb(37, 36, 41))
-        .stroke(Stroke::new(1.0, Color32::from_gray(67)));
-    let height = (button.rect.top() - top - 24.0).clamp(42.0, 240.0);
+    let frame = square_popup_frame(ui);
+    let height = (button.rect.top() - top - 19.0).clamp(42.0, 240.0);
+    let mut anchor = button.rect;
+    if align == egui::RectAlign::TOP_END {
+        anchor.max.x = ui.clip_rect().right() - 12.0;
+    }
     egui::Popup::menu(button)
+        .anchor(anchor)
         .align(align)
         .align_alternatives(&[])
         .gap(5.0)
@@ -1970,24 +2245,132 @@ fn composer_popup(
         .is_some()
 }
 
-fn menu_choice(ui: &mut Ui, label: &str, detail: Option<&str>, selected: bool) -> bool {
-    let title = RichText::new(label).strong();
-    let button = Button::selectable(selected, title)
-        .right_text("    ")
-        .wrap();
-    let response = ui.add_sized([ui.available_width(), 25.0], button);
+fn menu_choice(
+    ui: &mut Ui,
+    label: &str,
+    width: f32,
+    selected: bool,
+    permission: Option<Permission>,
+) -> bool {
+    let (rect, mut response) =
+        ui.allocate_exact_size(vec2(width.max(1.0), 27.0), egui::Sense::click());
+    response.widget_info(|| {
+        egui::WidgetInfo::selected(egui::Role::Button, ui.is_enabled(), selected, label)
+    });
+    if selected || response.hovered() || response.has_focus() {
+        let fill = if selected {
+            Color32::from_rgb(62, 47, 41)
+        } else {
+            Color32::from_gray(43)
+        };
+        ui.painter().rect_filled(rect, 0.0, fill);
+    }
+    let color = if selected {
+        SIDEBAR_ACCENT
+    } else {
+        Color32::from_rgb(218, 216, 220)
+    };
+    let left = if let Some(permission) = permission {
+        paint_permission_icon(ui, rect.left_center() + vec2(13.0, 0.0), permission, color);
+        27.0
+    } else {
+        7.0
+    };
     if selected {
-        ui.painter().circle_filled(
-            response.rect.right_center() - vec2(10.0, 0.0),
-            3.0,
-            SIDEBAR_ACCENT,
+        let center = rect.right_center() - vec2(10.0, 0.0);
+        ui.painter().line_segment(
+            [center + vec2(-4.0, 0.0), center + vec2(-1.0, 3.0)],
+            Stroke::new(1.5, color),
+        );
+        ui.painter().line_segment(
+            [center + vec2(-1.0, 3.0), center + vec2(4.0, -3.0)],
+            Stroke::new(1.5, color),
         );
     }
-    if let Some(detail) = detail {
-        ui.add(egui::Label::new(RichText::new(detail).weak().small()).wrap());
-        ui.add_space(4.0);
+    paint_header_label(
+        ui,
+        Rect::from_min_max(
+            rect.min + vec2(left, 0.0),
+            rect.max - vec2(if selected { 19.0 } else { 4.0 }, 0.0),
+        ),
+        label,
+        12.0,
+        color,
+    );
+    if let Some(permission) = permission {
+        response = response.on_hover_text(match permission {
+            Permission::Read => "Inspect project files with a read-only sandbox.",
+            Permission::Workspace => {
+                "Edit project files and run commands in the workspace sandbox."
+            }
+            Permission::Full => {
+                "Run unrestricted commands on the host and control the selected desktop."
+            }
+        });
+    } else {
+        response = response.on_hover_text(label);
     }
     response.clicked()
+}
+
+fn paint_permission_icon(ui: &Ui, center: egui::Pos2, permission: Permission, color: Color32) {
+    let stroke = Stroke::new(1.15, color);
+    let painter = ui.painter();
+    match permission {
+        Permission::Read => {
+            painter.add(egui::Shape::closed_line(
+                [
+                    (-7.0, 0.0),
+                    (-3.0, -3.5),
+                    (0.0, -4.3),
+                    (3.0, -3.5),
+                    (7.0, 0.0),
+                    (3.0, 3.5),
+                    (0.0, 4.3),
+                    (-3.0, 3.5),
+                ]
+                .map(|(x, y)| center + vec2(x, y))
+                .to_vec(),
+                stroke,
+            ));
+            painter.circle_filled(center, 1.7, color);
+        }
+        Permission::Workspace => {
+            painter.add(egui::Shape::closed_line(
+                [
+                    (-6.0, 4.5),
+                    (-6.0, -4.5),
+                    (-1.5, -4.5),
+                    (0.0, -2.4),
+                    (6.0, -2.4),
+                    (6.0, 4.5),
+                ]
+                .map(|(x, y)| center + vec2(x, y))
+                .to_vec(),
+                stroke,
+            ));
+        }
+        Permission::Full => {
+            painter.rect_stroke(
+                Rect::from_center_size(center + vec2(0.0, 2.0), vec2(10.0, 7.0)),
+                0,
+                stroke,
+                egui::StrokeKind::Inside,
+            );
+            painter.add(egui::Shape::line(
+                [
+                    (1.0, -1.5),
+                    (1.0, -4.0),
+                    (2.8, -5.5),
+                    (4.8, -4.0),
+                    (4.8, -2.8),
+                ]
+                .map(|(x, y)| center + vec2(x - 3.0, y))
+                .to_vec(),
+                stroke,
+            ));
+        }
+    }
 }
 
 fn reasoning_label(effort: &str) -> String {
@@ -2002,21 +2385,9 @@ fn reasoning_label(effort: &str) -> String {
 
 fn composer_permissions(ui: &mut Ui, permission: &mut Permission) {
     ui.strong("Permissions");
-    for (mode, detail) in [
-        (
-            Permission::Read,
-            "Inspect project files with a read-only sandbox.",
-        ),
-        (
-            Permission::Workspace,
-            "Edit project files and run commands in the workspace sandbox.",
-        ),
-        (
-            Permission::Full,
-            "Run unrestricted commands on the host and control the selected desktop.",
-        ),
-    ] {
-        if menu_choice(ui, mode.label(), Some(detail), *permission == mode) {
+    let width = ui.available_width();
+    for mode in [Permission::Read, Permission::Workspace, Permission::Full] {
+        if menu_choice(ui, mode.label(), width, *permission == mode, Some(mode)) {
             *permission = mode;
             ui.close();
         }
@@ -2351,6 +2722,15 @@ fn copy_row(ui: &mut Ui, row: &Message) {
 }
 
 fn decode_image(encoded: &str) -> Result<egui::ColorImage, String> {
+    decode_image_limited(encoded, 8192, 128 * 1024 * 1024, 1440)
+}
+
+fn decode_image_limited(
+    encoded: &str,
+    max_dimension: u32,
+    max_alloc: u64,
+    preview_size: u32,
+) -> Result<egui::ColorImage, String> {
     let error = |_| "Couldn’t decode this image preview.".to_owned();
     let data = base64::engine::general_purpose::STANDARD
         .decode(encoded)
@@ -2359,14 +2739,14 @@ fn decode_image(encoded: &str) -> Result<egui::ColorImage, String> {
         .with_guessed_format()
         .map_err(|_| "Unknown image format.".to_owned())?;
     let mut limits = image::Limits::default();
-    limits.max_image_width = Some(8192);
-    limits.max_image_height = Some(8192);
-    limits.max_alloc = Some(128 * 1024 * 1024);
+    limits.max_image_width = Some(max_dimension);
+    limits.max_image_height = Some(max_dimension);
+    limits.max_alloc = Some(max_alloc);
     reader.limits(limits);
     let rgba = reader
         .decode()
         .map_err(error)?
-        .thumbnail(1440, 1440)
+        .thumbnail(preview_size, preview_size)
         .into_rgba8();
     Ok(egui::ColorImage::from_rgba_unmultiplied(
         [rgba.width() as usize, rgba.height() as usize],

@@ -22,6 +22,9 @@ import (
 //go:embed project_bridge.py
 var projectBridge string
 
+//go:embed prompt_suggestion.cjs
+var promptSuggestion string
+
 //go:embed orb-codex/*.js orb-codex/*.py
 var orbCodex embed.FS
 
@@ -82,7 +85,12 @@ func OrbProjectStart(peer, request *C.char) C.ulonglong {
 	stream := &projectStream{cancel: cancel, input: make(chan projectMessage, 16), output: make(chan []byte, 8)}
 	id := nextProjectStream.Add(1)
 	projectStreams.Store(id, stream)
-	go runProjectStream(ctx, client, stream, payload)
+	bridge := projectBridge
+	if req.Mode == "suggest" {
+		script, _ := json.Marshal(promptSuggestion)
+		bridge = "PROMPT_SUGGESTION = " + string(script) + "\n" + bridge
+	}
+	go runProjectStream(ctx, client, stream, payload, bridge)
 	return C.ulonglong(id)
 }
 
@@ -191,7 +199,7 @@ func OrbProjectRead(id C.ulonglong, buf *C.char, size C.int) C.int {
 	return C.int(n)
 }
 
-func runProjectStream(ctx context.Context, client *ssh.Client, stream *projectStream, request string) {
+func runProjectStream(ctx context.Context, client *ssh.Client, stream *projectStream, request, bridge string) {
 	defer close(stream.output)
 	defer stream.cancel()
 	send := func(data []byte) bool {
@@ -224,7 +232,7 @@ func runProjectStream(ctx context.Context, client *ssh.Client, stream *projectSt
 		return
 	}
 	session.Stderr = io.Discard
-	if err := session.Start("exec python3 -u -c '" + strings.ReplaceAll(projectBridge, "'", "'\\''") + "'"); err != nil {
+	if err := session.Start("exec python3 -u -c '" + strings.ReplaceAll(bridge, "'", "'\\''") + "'"); err != nil {
 		fail(err)
 		return
 	}

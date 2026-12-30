@@ -15,11 +15,13 @@ class ProjectUploadTest(unittest.TestCase):
     def test_mixed_upload_preserves_binary_and_next_command(self):
         text = "Some UTF-8 data: café".encode()
         image = b"\x89PNG\r\n\x1a\n" + b"\x00\xff" * 90000
-        source = io.BytesIO(text + image + b'end\n{"op":"stop"}\n')
+        archive = b"PK\x03\x04" + b"\x00\x9f" * 70000
+        source = io.BytesIO(text + image + archive + b'end\n{"op":"stop"}\n')
         job = {
             "item": {"files": [
                 {"name": "notes.txt", "size": len(text)},
-                {"name": "screen.png", "size": len(image)},
+                {"name": "screen.png", "size": len(image), "thumbnail": "fixture-preview"},
+                {"name": "assets.bin", "size": len(archive)},
             ]},
             "input": [{"type": "text", "text": "Read the attachments."}],
         }
@@ -32,7 +34,11 @@ class ProjectUploadTest(unittest.TestCase):
             self.assertEqual(pathlib.Path(job["temp"]), staged)
             self.assertEqual(job["input"][1]["type"], "localImage")
             self.assertEqual(pathlib.Path(job["input"][1]["path"]).read_bytes(), image)
+            self.assertEqual(job["item"]["files"][1]["thumbnail"], "fixture-preview")
+            self.assertEqual(len(job["input"]), 2)
+            self.assertEqual(next(staged.glob("*.bin")).read_bytes(), archive)
             self.assertIn("notes.txt", job["input"][0]["text"])
+            self.assertIn("assets.bin", job["input"][0]["text"])
             self.assertIn("Read the attachments.", job["input"][0]["text"])
         self.assertEqual(source.readline(), b'{"op":"stop"}\n')
 

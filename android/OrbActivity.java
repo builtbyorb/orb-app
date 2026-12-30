@@ -10,6 +10,8 @@ import android.content.Context;
 import android.content.Intent;
 import android.content.pm.PackageInstaller;
 import android.database.Cursor;
+import android.graphics.Bitmap;
+import android.graphics.BitmapFactory;
 import android.graphics.Color;
 import android.graphics.drawable.ColorDrawable;
 import android.graphics.Rect;
@@ -25,18 +27,26 @@ import android.provider.Settings;
 import android.text.Editable;
 import android.text.InputType;
 import android.text.TextWatcher;
+import android.util.Base64;
 import android.util.TypedValue;
+import android.view.ContentInfo;
 import android.view.Gravity;
+import android.view.KeyEvent;
 import android.view.MotionEvent;
 import android.view.View;
 import android.view.Window;
 import android.view.WindowInsets;
 import android.view.WindowManager;
 import android.view.inputmethod.EditorInfo;
+import android.view.inputmethod.InputConnection;
+import android.view.inputmethod.InputConnectionWrapper;
+import android.view.inputmethod.InputContentInfo;
 import android.view.inputmethod.InputMethodManager;
 import android.widget.EditText;
+import android.webkit.MimeTypeMap;
 import android.widget.Toast;
 
+import java.io.ByteArrayOutputStream;
 import java.io.File;
 import java.io.FileOutputStream;
 import java.io.IOException;
@@ -47,6 +57,9 @@ import java.security.MessageDigest;
 import java.util.LinkedHashSet;
 import java.util.Set;
 import java.util.UUID;
+import java.util.concurrent.ConcurrentLinkedQueue;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
 import java.util.concurrent.atomic.AtomicReference;
 import org.json.JSONArray;
 import org.json.JSONException;
@@ -56,6 +69,9 @@ import javax.net.ssl.HttpsURLConnection;
 public final class OrbActivity extends NativeActivity {
     private static final int INSTALL_PERMISSION = 1;
     private static final int PICK_ATTACHMENTS = 2;
+    private static final String[] ATTACHMENT_TYPES = {
+        "image/*", "video/*", "audio/*", "application/*", "text/*"
+    };
     private static final String INSTALL_RESULT = "io.github.builtbyorb.orb.INSTALL_RESULT";
     private static volatile String status = "idle";
     private static volatile Intent confirmation;
@@ -63,15 +79,17 @@ public final class OrbActivity extends NativeActivity {
     private boolean resumed;
     private volatile int visibleWindowBottom;
     private volatile int composerTextHeight;
-    private final AtomicReference<String> attachmentResult = new AtomicReference<>();
+    private final ConcurrentLinkedQueue<String> attachmentResults = new ConcurrentLinkedQueue<>();
+    private final ExecutorService attachmentImports = Executors.newSingleThreadExecutor();
     private String attachmentProject;
-    private boolean importingAttachments;
     private final AtomicReference<String> composerEdit = new AtomicReference<>();
+    private final AtomicReference<String> composerHintAction = new AtomicReference<>();
     private EditText composer;
     private Dialog composerWindow;
     private WindowManager.LayoutParams composerLayout;
     private String composerKey;
     private boolean updatingComposer;
+    private String composerHint = "";
 
     private static native void composerChanged();
     private static native void defaultLink(String info);
@@ -186,7 +204,116 @@ public final class OrbActivity extends NativeActivity {
     }
 
     private void createComposer() {
-        composer = new EditText(this);
+        composer = new EditText(this) {
+            private boolean suggestionCanHandle(KeyEvent event) {
+                return composerKey != null && length() == 0 && !composerHint.isEmpty()
+                        && event.hasNoModifiers();
+            }
+
+            private void suggestKeyAction(String action) {
+                composerHintAction.set(composerKey + "\n" + action);
+                composerChanged();
+            }
+
+            private boolean swallowingEscape;
+
+            @Override
+            public boolean onKeyPreIme(int code, KeyEvent event) {
+                if (code == KeyEvent.KEYCODE_ESCAPE) {
+                    if (event.getAction() == KeyEvent.ACTION_DOWN && suggestionCanHandle(event)) {
+                        if (event.getRepeatCount() == 0) {
+                            swallowingEscape = true;
+                            suggestKeyAction("dismiss");
+                        }
+                        return true;
+                    }
+                    if (swallowingEscape) {
+                        if (event.getAction() == KeyEvent.ACTION_UP) swallowingEscape = false;
+                        return true;
+                    }
+                }
+                return super.onKeyPreIme(code, event);
+            }
+
+            @Override
+            public boolean onKeyDown(int code, KeyEvent event) {
+                if ((code == KeyEvent.KEYCODE_TAB || code == KeyEvent.KEYCODE_ESCAPE)
+                        && suggestionCanHandle(event)) {
+                    if (event.getRepeatCount() == 0) {
+                        suggestKeyAction(code == KeyEvent.KEYCODE_TAB ? "accept" : "dismiss");
+                    }
+                    return true;
+                }
+                return super.onKeyDown(code, event);
+            }
+
+            @Override
+            public InputConnection onCreateInputConnection(EditorInfo info) {
+                InputConnection connection = super.onCreateInputConnection(info);
+                if (connection == null || Build.VERSION.SDK_INT >= 31) return connection;
+                info.contentMimeTypes = ATTACHMENT_TYPES.clone();
+                return new InputConnectionWrapper(connection, false) {
+                    @Override
+                    public boolean commitContent(InputContentInfo content, int flags, Bundle options) {
+                        if (composerKey == null || content == null
+                                || !"content".equals(content.getContentUri().getScheme())) {
+                            return super.commitContent(content, flags, options);
+                        }
+                        boolean granted = (flags & InputConnection.INPUT_CONTENT_GRANT_READ_URI_PERMISSION) != 0;
+                        if (granted) {
+                            try {
+                                content.requestPermission();
+                            } catch (RuntimeException error) {
+                                Toast.makeText(OrbActivity.this, "Couldn’t open the pasted attachment.",
+                                        Toast.LENGTH_SHORT).show();
+                                return false;
+                            }
+                        }
+                        String mime = content.getDescription().getMimeType(0);
+                        importAttachments(composerKey, java.util.Collections.singleton(content.getContentUri()),
+                                mime, granted ? content::releasePermission : null);
+                        return true;
+                    }
+                };
+            }
+
+            @Override
+            public boolean onTextContextMenuItem(int id) {
+                if (Build.VERSION.SDK_INT < 31 && id == android.R.id.paste && composerKey != null) {
+                    ClipboardManager clipboard = getSystemService(ClipboardManager.class);
+                    ClipData clip = clipboard == null ? null : clipboard.getPrimaryClip();
+                    Set<Uri> files = new LinkedHashSet<>();
+                    if (clip != null) {
+                        for (int i = 0; i < clip.getItemCount(); i++) {
+                            ClipData.Item item = clip.getItemAt(i);
+                            if (isAttachment(item)) files.add(item.getUri());
+                        }
+                    }
+                    if (!files.isEmpty()) {
+                        // Retain any text delivered in the same clip.
+                        StringBuilder text = new StringBuilder();
+                        for (int i = 0; i < clip.getItemCount(); i++) {
+                            ClipData.Item item = clip.getItemAt(i);
+                            if (!isAttachment(item) && item.getText() != null) {
+                                if (text.length() != 0) text.append('\n');
+                                text.append(item.getText());
+                            }
+                        }
+                        if (text.length() != 0) {
+                            int start = Math.max(0, getSelectionStart());
+                            int end = Math.max(0, getSelectionEnd());
+                            getText().replace(Math.min(start, end), Math.max(start, end), text);
+                        }
+                        importAttachments(composerKey, files, clip.getDescription().getMimeType(0), null);
+                        return true;
+                    }
+                }
+                return super.onTextContextMenuItem(id);
+            }
+        };
+        if (Build.VERSION.SDK_INT >= 31) {
+            composer.setOnReceiveContentListener(ATTACHMENT_TYPES, (view, payload) -> receiveAttachments(payload));
+        }
         composerWindow = new Dialog(this, android.R.style.Theme_Material_NoActionBar) {
             @Override
             public void onBackPressed() {
@@ -249,15 +376,48 @@ public final class OrbActivity extends NativeActivity {
         });
     }
 
+    private static boolean isAttachment(ClipData.Item item) {
+        Uri uri = item.getUri();
+        return uri != null && "content".equals(uri.getScheme());
+    }
+
+    private ContentInfo receiveAttachments(ContentInfo payload) {
+        if (composerKey == null || payload.getSource() == ContentInfo.SOURCE_AUTOFILL
+                || (payload.getFlags() & ContentInfo.FLAG_CONVERT_TO_PLAIN_TEXT) != 0) {
+            return payload;
+        }
+        ClipData clip = payload.getClip();
+        Set<Uri> files = new LinkedHashSet<>();
+        ClipData remaining = null;
+        for (int i = 0; i < clip.getItemCount(); i++) {
+            ClipData.Item item = clip.getItemAt(i);
+            if (isAttachment(item)) {
+                files.add(item.getUri());
+            } else if (remaining == null) {
+                remaining = new ClipData(clip.getDescription(), item);
+            } else {
+                remaining.addItem(item);
+            }
+        }
+        if (files.isEmpty()) return payload;
+        importAttachments(composerKey, files, clip.getDescription().getMimeType(0),
+                payload::getClip);
+        return remaining == null ? null : new ContentInfo.Builder(payload).setClip(remaining).build();
+    }
+
     public String takeOrbComposerEdit() {
         return composerEdit.getAndSet(null);
+    }
+
+    public String takeOrbHintAction() {
+        return composerHintAction.getAndSet(null);
     }
 
     public int orbComposerTextHeight() {
         return composerTextHeight;
     }
 
-    public void showOrbComposer(String key, String previous, String text,
+    public void showOrbComposer(String key, String previous, String text, String hint,
                                 int x, int y, int width, int height, int fontSize, boolean covered) {
         runOnUiThread(() -> {
             if (isFinishing() || isDestroyed()) {
@@ -277,11 +437,16 @@ public final class OrbActivity extends NativeActivity {
                 }
             }
             composerKey = key;
+            if (!composerHint.equals(hint) || changedProject) {
+                composerHint = hint;
+                composer.setHint(hint.isEmpty() ? "Ask Codex…" : hint);
+            }
             if (Math.round(composer.getTextSize()) != fontSize) {
                 composer.setTextSize(TypedValue.COMPLEX_UNIT_PX, fontSize);
             }
             // NativeActivity renders egui directly to its surface. A separate application
             // window gives the editor a visible surface and supports Android selection handles.
+            composer.setCursorVisible(!covered);
             composer.setAlpha(covered ? 0f : 1f);
             int touchFlag = WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE;
             if (composerLayout == null) {
@@ -317,6 +482,7 @@ public final class OrbActivity extends NativeActivity {
     @Override
     protected void onDestroy() {
         hideOrbComposer();
+        attachmentImports.shutdown();
         super.onDestroy();
     }
 
@@ -337,13 +503,14 @@ public final class OrbActivity extends NativeActivity {
             composer = null;
             composerLayout = null;
             composerKey = null;
+            composerHint = "";
             composerTextHeight = 0;
         });
     }
 
     public void pickOrbAttachments(String key) {
         runOnUiThread(() -> {
-            if (attachmentProject != null || importingAttachments || isFinishing() || isDestroyed()) {
+            if (attachmentProject != null || isFinishing() || isDestroyed()) {
                 return;
             }
             attachmentProject = key;
@@ -361,7 +528,7 @@ public final class OrbActivity extends NativeActivity {
     }
 
     public String takeOrbAttachments() {
-        return attachmentResult.getAndSet(null);
+        return attachmentResults.poll();
     }
 
     private void importAttachments(String key, Intent data) {
@@ -374,46 +541,59 @@ public final class OrbActivity extends NativeActivity {
             }
         }
         if (data.getData() != null) uris.add(data.getData());
-        if (uris.isEmpty()) return;
+        importAttachments(key, uris, data.getType(), null);
+    }
 
-        importingAttachments = true;
+    private void importAttachments(String key, Set<Uri> uris, String fallbackMime, Runnable release) {
+        if (uris.isEmpty()) return;
         Toast.makeText(this, "Adding attachments…", Toast.LENGTH_SHORT).show();
-        new Thread(() -> {
+        attachmentImports.execute(() -> {
             JSONArray files = new JSONArray();
             int failed = 0;
             File directory = new File(getFilesDir(), "chat-attachments");
             byte[] buffer = new byte[64 * 1024];
-            for (Uri uri : uris) {
-                try {
-                    files.put(importAttachment(uri, directory, buffer));
-                } catch (IOException | JSONException | RuntimeException error) {
-                    failed++;
+            try {
+                for (Uri uri : uris) {
+                    try {
+                        files.put(importAttachment(uri, directory, buffer, fallbackMime));
+                    } catch (IOException | JSONException | RuntimeException error) {
+                        failed++;
+                    }
                 }
+                attachmentResults.add(new JSONObject().put("key", key)
+                        .put("files", files).put("failed", failed).toString());
+                composerChanged();
+            } catch (JSONException error) {
+                runOnUiThread(() -> Toast.makeText(this, "Couldn’t add attachments to the draft.",
+                        Toast.LENGTH_SHORT).show());
+            } finally {
+                if (release != null) release.run();
             }
-            final int failedFiles = failed;
-            runOnUiThread(() -> {
-                importingAttachments = false;
-                try {
-                    attachmentResult.set(new JSONObject().put("key", key)
-                            .put("files", files).put("failed", failedFiles).toString());
-                    composerChanged();
-                } catch (JSONException impossible) {
-                    Toast.makeText(this, "Couldn’t add attachments to the draft.", Toast.LENGTH_SHORT).show();
-                }
-            });
-        }, "orb-attachments").start();
+        });
     }
 
-    private JSONObject importAttachment(Uri uri, File directory, byte[] buffer)
+    private JSONObject importAttachment(Uri uri, File directory, byte[] buffer, String fallbackMime)
             throws IOException, JSONException {
         if (!"content".equals(uri.getScheme())) throw new IOException("Expected a file provider");
         if (!directory.isDirectory() && !directory.mkdirs()) throw new IOException("Couldn’t save files");
+        String mime;
+        try {
+            mime = getContentResolver().getType(uri);
+        } catch (RuntimeException error) {
+            mime = null;
+        }
+        if (mime == null || "application/octet-stream".equals(mime)) mime = fallbackMime;
         String name = null;
         try (Cursor cursor = getContentResolver().query(uri,
                 new String[]{OpenableColumns.DISPLAY_NAME}, null, null, null)) {
             if (cursor != null && cursor.moveToFirst()) name = cursor.getString(0);
+        } catch (RuntimeException ignored) {
+            // Clipboard and IME providers may only implement opening the URI.
         }
-        if (name == null || name.trim().isEmpty()) name = "Attachment";
+        if (name == null || name.trim().isEmpty()) {
+            String extension = mime == null ? null : MimeTypeMap.getSingleton().getExtensionFromMimeType(mime);
+            name = extension == null ? "Attachment" : "Attachment." + extension;
+        }
         name = name.replace('/', '_').replace('\\', '_').replaceAll("[\\p{Cntrl}]", "_");
         String id = UUID.randomUUID().toString();
         File file = new File(directory, id);
@@ -430,10 +610,42 @@ public final class OrbActivity extends NativeActivity {
                 }
             }
             JSONObject result = new JSONObject().put("id", id).put("name", name).put("size", size);
+            String thumbnail = attachmentThumbnail(file);
+            if (thumbnail != null) result.put("thumbnail", thumbnail);
             done = true;
             return result;
         } finally {
             if (!done) file.delete();
+        }
+    }
+
+    private static String attachmentThumbnail(File file) {
+        BitmapFactory.Options options = new BitmapFactory.Options();
+        options.inJustDecodeBounds = true;
+        BitmapFactory.decodeFile(file.getPath(), options);
+        if (options.outWidth <= 0 || options.outHeight <= 0) return null;
+        int edge = Math.max(options.outWidth, options.outHeight);
+        int target = 144;
+        options.inJustDecodeBounds = false;
+        options.inSampleSize = 1;
+        while (edge / options.inSampleSize > target * 2) options.inSampleSize *= 2;
+        Bitmap bitmap = BitmapFactory.decodeFile(file.getPath(), options);
+        if (bitmap == null) return null;
+        Bitmap scaled = bitmap;
+        try {
+            int width = bitmap.getWidth();
+            int height = bitmap.getHeight();
+            float scale = (float) target / Math.max(width, height);
+            if (scale < 1) {
+                scaled = Bitmap.createScaledBitmap(bitmap, Math.max(1, Math.round(width * scale)),
+                        Math.max(1, Math.round(height * scale)), true);
+            }
+            ByteArrayOutputStream bytes = new ByteArrayOutputStream();
+            return scaled.compress(Bitmap.CompressFormat.JPEG, 78, bytes)
+                    ? Base64.encodeToString(bytes.toByteArray(), Base64.NO_WRAP) : null;
+        } finally {
+            if (scaled != bitmap) scaled.recycle();
+            bitmap.recycle();
         }
     }
 

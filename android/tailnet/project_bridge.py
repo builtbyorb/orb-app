@@ -350,6 +350,10 @@ def main():
                                        root=str(root), name=root.name or str(root))))
     elif mode == "models":
         emit(run_node(MODELS, str(root), 20))
+    elif mode == "suggest":
+        if "PROMPT_SUGGESTION" not in globals():
+            raise ValueError("Suggestion worker unavailable.")
+        emit(run_node(PROMPT_SUGGESTION, {k: req[k] for k in ("rows", "model", "effort")}, 22))
     elif mode == "tool" and DESKTOP.fullmatch(req["desktop"]):
         emit(run_node(DESKTOP_TOOL, req, 38))
     else:

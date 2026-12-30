@@ -30,6 +30,7 @@ pub extern "system" fn Java_io_github_builtbyorb_orb_OrbActivity_composerChanged
 pub struct NativeComposer {
     shown: Option<(String, [i32; 5])>,
     text: String,
+    hint: String,
     covered: bool,
     text_height: i32,
 }
@@ -99,6 +100,28 @@ impl NativeComposer {
         })
     }
 
+    pub fn take_hint_action(&self, activity: &AndroidApp) -> jni::errors::Result<Option<String>> {
+        let vm = unsafe { jni::JavaVM::from_raw(activity.vm_as_ptr().cast()) };
+        let raw = activity.activity_as_ptr() as jni::sys::jobject;
+        vm.attach_current_thread(|env| {
+            let activity = unsafe { env.as_cast_raw::<JObject>(&raw)? };
+            let value = env
+                .call_method(
+                    activity,
+                    jni_str!("takeOrbHintAction"),
+                    jni_sig!("()Ljava/lang/String;"),
+                    &[],
+                )?
+                .l()?;
+            if value.is_null() {
+                return Ok(None);
+            }
+            env.cast_local::<JString>(value)?
+                .try_to_string(env)
+                .map(Some)
+        })
+    }
+
     pub fn text_height(&self, key: &str, pixels_per_point: f32) -> f32 {
         if self.shown.as_ref().is_some_and(|(shown, _)| shown == key) {
             self.text_height as f32 / pixels_per_point
@@ -112,6 +135,7 @@ impl NativeComposer {
         activity: &AndroidApp,
         key: &str,
         text: &str,
+        hint: &str,
         rect: Rect,
         scale: f32,
         font_size: f32,
@@ -130,7 +154,7 @@ impl NativeComposer {
             .shown
             .as_ref()
             .is_none_or(|(id, old)| id != key || *old != bounds);
-        let update = geometry || self.text != text || self.covered != covered;
+        let update = geometry || self.text != text || self.hint != hint || self.covered != covered;
         if !update && !pick_files {
             return Ok(());
         }
@@ -142,14 +166,16 @@ impl NativeComposer {
             if update {
                 let previous = env.new_string(&self.text)?;
                 let text = env.new_string(text)?;
+                let hint = env.new_string(hint)?;
                 env.call_method(
                     &activity,
                     jni_str!("showOrbComposer"),
-                    jni_sig!("(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;IIIIIZ)V"),
+                    jni_sig!("(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;IIIIIZ)V"),
                     &[
                         (&key).into(),
                         (&previous).into(),
                         (&text).into(),
+                        (&hint).into(),
                         bounds[0].into(),
                         bounds[1].into(),
                         bounds[2].into(),
@@ -173,6 +199,7 @@ impl NativeComposer {
         })?;
         self.shown = Some((key.to_owned(), bounds));
         self.text = text.to_owned();
+        self.hint = hint.to_owned();
         self.covered = covered;
         Ok(())
     }
