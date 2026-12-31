@@ -3187,6 +3187,15 @@ fn desktop_option(
     }
 }
 
+fn chat_scroll_source() -> egui::scroll_area::ScrollSource {
+    use egui::scroll_area::ScrollSource;
+    if cfg!(target_os = "linux") {
+        ScrollSource::SCROLL_BAR | ScrollSource::MOUSE_WHEEL
+    } else {
+        ScrollSource::ALL
+    }
+}
+
 fn chat_view(
     ui: &mut Ui,
     chat: &mut Chat,
@@ -3351,7 +3360,7 @@ fn chat_view(
                     .id_salt(chat.selected.key())
                     .auto_shrink([false, false])
                     .stick_to_bottom(true)
-                    .scroll_source(egui::scroll_area::ScrollSource::ALL)
+                    .scroll_source(chat_scroll_source())
                     .show_viewport(ui, |ui, viewport| {
                         let origin = ui.next_widget_position().y;
                         if chat.joined && chat.messages.is_empty() {
@@ -4810,6 +4819,10 @@ fn render_markdown(
         let available = ui.available_rect_before_wrap();
         ui.scope_builder(UiBuilder::new().max_rect(available), |ui| {
             ui.set_max_width(available.width());
+            #[cfg(target_os = "linux")]
+            {
+                ui.style_mut().interaction.selectable_labels = true;
+            }
             ui.visuals_mut().widgets.noninteractive.fg_stroke.color = Color32::from_gray(214);
             let with_refs;
             let source = if references.is_empty() {
@@ -4997,6 +5010,70 @@ fn previews_markdown_images_from_the_project_folder() {
     assert_eq!(result.images, [path]);
     let result = prepare_markdown("![Island](https://example.com/screenshot.png)");
     assert!(result.images.is_empty());
+}
+
+#[cfg(all(test, target_os = "linux"))]
+#[test]
+fn copies_selected_inline_code_from_a_chat_reply() {
+    use egui::{Event, Modifiers, OutputCommand, PointerButton, RawInput, Shape, text::CCursor};
+
+    let ctx = egui::Context::default();
+    let mut cache = egui_commonmark::CommonMarkCache::default();
+    let mut message = Message {
+        role: "assistant".into(),
+        text: "Sample value: `demo-value-42`".into(),
+        ..Default::default()
+    };
+    let mut draw = |events| {
+        ctx.run_ui(
+            RawInput {
+                screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(420.0, 135.0))),
+                events,
+                ..Default::default()
+            },
+            |ui| {
+                ui.style_mut().interaction.selectable_labels = false;
+                egui::ScrollArea::vertical()
+                    .scroll_source(chat_scroll_source())
+                    .show(ui, |ui| message_row(ui, &mut message, &mut cache));
+            },
+        )
+    };
+    let first = draw(vec![]);
+    let (start, end) = first
+        .shapes
+        .iter()
+        .find_map(|shape| {
+            let Shape::Text(text) = &shape.shape else {
+                return None;
+            };
+            let source = text.galley.text();
+            let token = source.find("demo-value-42")?;
+            let start = token + "demo-".len();
+            let end = start + "value".len();
+            let at = |byte| {
+                let cursor = CCursor::new(source[..byte].chars().count());
+                text.pos + text.galley.pos_from_cursor(cursor).center().to_vec2()
+            };
+            Some((at(start) + vec2(0.1, 0.0), at(end) - vec2(0.1, 0.0)))
+        })
+        .expect("inline code laid out as text");
+    let button = |pos, pressed| Event::PointerButton {
+        pos,
+        button: PointerButton::Primary,
+        pressed,
+        modifiers: Modifiers::NONE,
+    };
+    let _ = draw(vec![Event::PointerMoved(start), button(start, true)]);
+    let _ = draw(vec![Event::PointerMoved(end)]);
+    let _ = draw(vec![button(end, false)]);
+    let copied = draw(vec![Event::Copy]).platform_output.commands;
+    assert!(
+        copied
+            .iter()
+            .any(|command| matches!(command, OutputCommand::CopyText(text) if text == "value")),
+        "{copied:?}"
+    );
 }
 
 #[cfg(all(test, target_os = "linux"))]
