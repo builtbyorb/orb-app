@@ -325,6 +325,65 @@ def completed_turns(turns):
 
 
 
+def project_notifications(after, pending):
+    """Read completed prompts from the shared runner without modifying its database."""
+    if (after is not None and (type(after) is not int or after < 0)
+            or not isinstance(pending, list) or len(pending) > 128
+            or any(not isinstance(item, str) or not PROJECT.fullmatch(item) for item in pending)):
+        raise ValueError("Invalid notification cursor.")
+    path = RUNNER / "runner.sqlite"
+    if not path.is_file():
+        return {"cursor": None, "pending": [], "notifications": []}
+    with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, timeout=3)) as db:
+        db.execute("BEGIN")
+        latest = db.execute("SELECT coalesce(max(revision),0) FROM messages").fetchone()[0]
+        prompt = ("SELECT m.id,m.pid,m.rowid,m.revision,p.root FROM messages m "
+                  "JOIN projects p ON p.pid=m.pid ")
+        prompt_filter = ("json_extract(m.data,'$.role')='user' "
+                         "AND coalesce(json_extract(m.data,'$.steered'),0)=0")
+        if after is None or after > latest:
+            active = db.execute(
+                prompt + "JOIN queue q ON q.id=m.id AND q.pid=m.pid WHERE q.started=1 AND " + prompt_filter
+                + " ORDER BY m.revision LIMIT 128"
+            ).fetchall()
+            return {"cursor": latest, "pending": [row[0] for row in active if PROJECT.fullmatch(row[0])], "notifications": []}
+        fresh = db.execute(
+            prompt + "WHERE m.revision>? AND " + prompt_filter + " ORDER BY m.revision LIMIT 128",
+            (after,),
+        ).fetchall()
+        cursor = fresh[-1][3] if len(fresh) == 128 else latest
+        watched = {row[0]: row for row in fresh}
+        if pending:
+            places = ",".join("?" for _ in pending)
+            watched.update({row[0]: row for row in db.execute(
+                prompt + f"WHERE m.id IN ({places}) AND " + prompt_filter, pending
+            )})
+        waiting, notifications = [], []
+        for turn, pid, position, _, root in watched.values():
+            if not PROJECT.fullmatch(turn) or not PROJECT.fullmatch(pid):
+                continue
+            if db.execute("SELECT 1 FROM queue WHERE id=? AND pid=?", (turn, pid)).fetchone():
+                waiting.append(turn)
+                continue
+            following = db.execute(
+                "SELECT m.rowid FROM messages m WHERE m.pid=? AND m.rowid>? AND "
+                + prompt_filter + " ORDER BY m.rowid LIMIT 1",
+                (pid, position),
+            ).fetchone()
+            failure = db.execute(
+                "SELECT json_extract(data,'$.text') FROM messages WHERE pid=? AND rowid>? "
+                "AND (? IS NULL OR rowid<?) AND json_extract(data,'$.role')='error' "
+                "ORDER BY rowid LIMIT 1",
+                (pid, position, following[0] if following else None, following[0] if following else None),
+            ).fetchone()
+            if failure and failure[0] == "Stopped":
+                continue
+            folder = pathlib.Path(root)
+            notifications.append(dict(id=turn, pid=pid, root=str(folder),
+                                      project=folder.name or str(folder), failed=bool(failure)))
+        return {"cursor": cursor, "pending": waiting[:128], "notifications": notifications}
+
+
 def browse_folders(location):
     if location is None:
         projects = HOME / "Projects"
@@ -708,6 +767,9 @@ def main():
         return
     if mode == "chat_preferences":
         emit(chat_preferences(req["pid"], req["changes"], req.get("defaults", {})))
+        return
+    if mode == "notifications":
+        emit(project_notifications(req.get("cursor"), req.get("pending", [])))
         return
     if mode == "completed_turns":
         emit(completed_turns(req["turns"]))

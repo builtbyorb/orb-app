@@ -16,6 +16,8 @@ With Rust, Go 1.27.4 or newer, a C toolchain, and Python 3 installed, run `bash 
 
 Orb stores window navigation in `${XDG_CONFIG_HOME:-~/.config}/orb` and local data in `${XDG_DATA_HOME:-~/.local/share}/orb`. Run the same install script to update a Linux build.
 
+Open **Notifications** to see new completed or failed runs from connected project servers. **Settings → Notifications** controls which events show desktop alerts, whether they play a sound, and provides a test button. System alerts use `notify-send` from `libnotify`. Sound uses the Linux sound theme through `canberra-gtk-play` from `libcanberra`.
+
 ## Chat attachments
 
 Files linked by Codex appear beneath the reply. Open images in the gallery, use **Preview** for video, audio, PDFs, and common text files, or choose **Save file**. Animated GIFs play in the gallery. Android uses the system save dialog. Linux saves to the configured Downloads folder.

@@ -30,13 +30,19 @@ pub(crate) fn square_corners(ui: &mut Ui) {
 pub(crate) enum SettingRow {
     Appearance,
     Ssh,
+    Notifications,
     About,
 }
 
 pub(crate) fn row_title(ui: &mut Ui, row: SettingRow) {
     use egui::{Align2, FontId, Sense, vec2};
 
-    let (title, _) = ui.allocate_exact_size(vec2(152.0, 28.0), Sense::hover());
+    let width = if matches!(row, SettingRow::Notifications) {
+        164.0
+    } else {
+        152.0
+    };
+    let (title, _) = ui.allocate_exact_size(vec2(width, 28.0), Sense::hover());
     let icon = title.left_center() + vec2(10.0, 0.0);
     let tint = crate::SIDEBAR_TEXT;
     let stroke = Stroke::new(1.4, tint);
@@ -51,6 +57,10 @@ pub(crate) fn row_title(ui: &mut Ui, row: SettingRow) {
             painter.line_segment([icon + vec2(0.0, -1.0), icon + vec2(-7.0, 6.0)], stroke);
             painter.line_segment([icon + vec2(-5.0, 4.0), icon + vec2(-2.0, 7.0)], stroke);
             "SSH key"
+        }
+        SettingRow::Notifications => {
+            super::notifications::paint_bell(ui, icon, tint);
+            "Notifications"
         }
         SettingRow::About => {
             painter.circle_stroke(icon, 8.0, stroke);

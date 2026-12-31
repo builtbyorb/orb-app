@@ -1,3 +1,4 @@
+pub(super) mod notifications;
 pub(super) mod settings;
 pub(super) mod window_tabs;
 

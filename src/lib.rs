@@ -215,6 +215,8 @@ enum Page {
     Projects,
     Server,
     Desktops,
+    #[cfg(target_os = "linux")]
+    Notifications,
     Settings,
 }
 
@@ -226,6 +228,8 @@ enum SavedPage {
     Projects,
     Server(servers::SavedScreen),
     Desktops,
+    #[cfg(target_os = "linux")]
+    Notifications,
     Settings,
 }
 
@@ -244,6 +248,8 @@ struct Orb {
     update: Update,
     #[cfg(target_os = "linux")]
     linux_settings: linux::settings::Settings,
+    #[cfg(target_os = "linux")]
+    notifications: linux::notifications::Notifications,
     sidebar_open: bool,
     page: Page,
     page_path: Option<PathBuf>,
@@ -264,6 +270,8 @@ impl Orb {
             Page::Projects => SavedPage::Projects,
             Page::Server => SavedPage::Server(self.servers.saved_screen()),
             Page::Desktops => SavedPage::Desktops,
+            #[cfg(target_os = "linux")]
+            Page::Notifications => SavedPage::Notifications,
             Page::Settings => SavedPage::Settings,
         };
         if current != self.last_page {
@@ -509,6 +517,8 @@ impl Orb {
         let title = match self.page {
             Page::Server => self.servers.title(),
             Page::Desktops => "Desktops",
+            #[cfg(target_os = "linux")]
+            Page::Notifications => "Notifications",
             _ => "Settings",
         };
         #[cfg(target_os = "linux")]
@@ -616,6 +626,16 @@ impl Orb {
                     }
                     return;
                 }
+                #[cfg(target_os = "linux")]
+                if self.page == Page::Notifications {
+                    ui.set_clip_rect(ui.clip_rect().intersect(body));
+                    if let Some(entry) = self.notifications.show(ui, body.height()) {
+                        self.desktops.viewer = None;
+                        self.projects.open_notification(entry);
+                        self.page = Page::Projects;
+                    }
+                    return;
+                }
                 egui::ScrollArea::vertical()
                     .id_salt(title)
                     .auto_shrink([false, true])
@@ -697,6 +717,8 @@ impl Orb {
                         self.linux_settings.appearance(ui);
                         ui.add_space(12.0);
                         self.ssh_key.show(ui, &self.activity);
+                        ui.add_space(12.0);
+                        self.notifications.settings(ui);
                         ui.add_space(12.0);
                         linux::settings::about(ui);
                     });
@@ -916,18 +938,30 @@ impl Orb {
         let server_row = Rect::from_min_size(projects_row.left_bottom(), home_row.size());
         let desktop_row = Rect::from_min_size(server_row.left_bottom(), home_row.size());
         #[cfg(target_os = "linux")]
-        let settings_row = Rect::from_min_size(desktop_row.left_bottom(), home_row.size());
+        let notifications_row = Rect::from_min_size(desktop_row.left_bottom(), home_row.size());
+        #[cfg(target_os = "linux")]
+        let settings_row = Rect::from_min_size(notifications_row.left_bottom(), home_row.size());
         for (item, label, page) in [
             (home_row, "Home", Page::Home),
             (projects_row, "Projects", Page::Projects),
             (server_row, "Server", Page::Server),
             (desktop_row, "Desktops", Page::Desktops),
             #[cfg(target_os = "linux")]
+            (notifications_row, "Notifications", Page::Notifications),
+            #[cfg(target_os = "linux")]
             (settings_row, "Settings", Page::Settings),
         ] {
             if ui
                 .scope_builder(UiBuilder::new().max_rect(item), |ui| {
-                    sidebar_item(ui, label, self.page == page)
+                    #[cfg(target_os = "linux")]
+                    let unread = if page == Page::Notifications {
+                        self.notifications.unread()
+                    } else {
+                        0
+                    };
+                    #[cfg(target_os = "android")]
+                    let unread = 0;
+                    sidebar_item(ui, label, self.page == page, unread)
                 })
                 .inner
             {
@@ -1022,7 +1056,7 @@ impl Orb {
         ui.add_space(4.0);
         ui.separator();
         if ui.available_height() >= 44.0 {
-            if sidebar_item(ui, "Settings", self.page == Page::Settings) {
+            if sidebar_item(ui, "Settings", self.page == Page::Settings, 0) {
                 ui.memory_mut(|memory| memory.surrender_focus(search_id));
                 self.sidebar_open = false;
                 self.page = Page::Settings;
@@ -1096,9 +1130,19 @@ fn sidebar_width(screen: Rect) -> f32 {
     }
 }
 
-fn sidebar_item(ui: &mut Ui, label: &str, selected: bool) -> bool {
+fn sidebar_item(ui: &mut Ui, label: &str, selected: bool, unread: usize) -> bool {
     let (row, response) = ui.allocate_exact_size(vec2(ui.available_width(), 44.0), Sense::click());
-    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, label));
+    response.widget_info(|| {
+        egui::WidgetInfo::labeled(
+            egui::Role::Button,
+            true,
+            if unread == 0 {
+                label.to_owned()
+            } else {
+                format!("{label}, {unread} unread")
+            },
+        )
+    });
     let pressed = response.is_pointer_button_down_on();
     let active = selected || response.hovered() || response.has_focus() || pressed;
     if active {
@@ -1155,6 +1199,9 @@ fn sidebar_item(ui: &mut Ui, label: &str, selected: bool) -> bool {
             ],
             stroke,
         ));
+    } else if cfg!(target_os = "linux") && label == "Notifications" {
+        #[cfg(target_os = "linux")]
+        linux::notifications::paint_bell(ui, center, tint);
     } else {
         let mut outline = Vec::with_capacity(32);
         for tooth in 0..8 {
@@ -1173,6 +1220,19 @@ fn sidebar_item(ui: &mut Ui, label: &str, selected: bool) -> bool {
         egui::FontId::proportional(15.0),
         tint,
     );
+    if unread > 0 {
+        ui.painter().text(
+            row.right_center() - vec2(12.0, 0.0),
+            Align2::RIGHT_CENTER,
+            if unread > 99 {
+                "99+".into()
+            } else {
+                unread.to_string()
+            },
+            egui::FontId::proportional(14.0),
+            SIDEBAR_ACCENT,
+        );
+    }
     response.clicked()
 }
 
@@ -1217,6 +1277,9 @@ impl eframe::App for Orb {
             cfg!(target_os = "linux") || self.page != Page::Home || self.servers.has_connections(),
         );
         self.servers.tick(ui.ctx(), self.tailnet.connected());
+        #[cfg(target_os = "linux")]
+        self.notifications
+            .poll(ui.ctx(), &self.servers.connected_hosts());
         #[cfg(target_os = "android")]
         self.projects.begin_composer_frame(&self.activity);
         #[cfg(target_os = "linux")]
@@ -1287,15 +1350,7 @@ impl eframe::App for Orb {
                         self.projects.tabs(),
                         self.page == Page::Projects,
                         self.page == Page::Home,
-                        if self.page == Page::Projects && self.desktops.viewer.is_none() {
-                            self.projects.desktop_sidebar()
-                        } else {
-                            None
-                        },
                     );
-                    if actions.toggle_desktops {
-                        self.projects.toggle_desktop_sidebar();
-                    }
                     if actions.home {
                         self.desktops.viewer = None;
                         self.page = Page::Home;
@@ -1500,6 +1555,8 @@ fn run(activity: OrbPlatform, options: eframe::NativeOptions) -> eframe::Result 
                     Page::Server
                 }
                 SavedPage::Desktops => Page::Desktops,
+                #[cfg(target_os = "linux")]
+                SavedPage::Notifications => Page::Notifications,
                 SavedPage::Settings => Page::Settings,
             };
             Ok(Box::new(Orb {
@@ -1513,6 +1570,10 @@ fn run(activity: OrbPlatform, options: eframe::NativeOptions) -> eframe::Result 
                 linux_settings: linux::settings::Settings::new(
                     activity.config.join("settings.json"),
                     &context.egui_ctx,
+                ),
+                #[cfg(target_os = "linux")]
+                notifications: linux::notifications::Notifications::new(
+                    activity.config.join("notifications.json"),
                 ),
                 activity,
                 #[cfg(target_os = "android")]

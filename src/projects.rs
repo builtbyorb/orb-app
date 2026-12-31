@@ -35,10 +35,10 @@ unsafe extern "C" {
     fn OrbProjectRead(id: u64, buffer: *mut c_char, capacity: c_int) -> c_int;
 }
 
-struct Stream(u64, Vec<u8>);
+pub(super) struct Stream(u64, Vec<u8>);
 
 impl Stream {
-    fn open(host: &str, request: Value) -> Option<Self> {
+    pub(super) fn open(host: &str, request: Value) -> Option<Self> {
         let host = CString::new(host).ok()?;
         let request = CString::new(request.to_string()).ok()?;
         let id = unsafe { OrbProjectStart(host.as_ptr(), request.as_ptr()) };
@@ -46,7 +46,7 @@ impl Stream {
     }
 
     // Ok(None) means the worker is still connected and no frame is ready.
-    fn read(&mut self) -> Result<Option<Value>, ()> {
+    pub(super) fn read(&mut self) -> Result<Option<Value>, ()> {
         loop {
             match unsafe {
                 OrbProjectRead(self.0, self.1.as_mut_ptr().cast(), self.1.len() as c_int)
@@ -1380,6 +1380,29 @@ impl Projects {
         true
     }
 
+    #[cfg(target_os = "linux")]
+    pub(super) fn open_notification(&mut self, entry: crate::linux::notifications::Entry) {
+        let selection = Selection {
+            host: entry.host,
+            label: entry.label,
+            project: Project {
+                pid: entry.turn.pid,
+                root: entry.turn.root,
+                name: entry.turn.project,
+            },
+        };
+        if !self
+            .chat
+            .as_ref()
+            .is_some_and(|chat| chat.selected.key() == selection.key())
+        {
+            self.select(Some(selection));
+        }
+        if let Some(chat) = &mut self.chat {
+            chat.jump_to_latest = true;
+        }
+    }
+
     pub fn poll(
         &mut self,
         ctx: &egui::Context,
@@ -1466,16 +1489,6 @@ impl Projects {
         }
     }
 
-    #[cfg(target_os = "linux")]
-    pub(super) fn desktop_sidebar(&self) -> Option<bool> {
-        self.chat.as_ref().map(|_| self.desktop_sidebar_open)
-    }
-
-    #[cfg(target_os = "linux")]
-    pub(super) fn toggle_desktop_sidebar(&mut self) {
-        self.desktop_sidebar_open = !self.desktop_sidebar_open;
-    }
-
     pub fn show(
         &mut self,
         ui: &mut Ui,
@@ -1486,23 +1499,6 @@ impl Projects {
         servers: &crate::servers::Servers,
         network: crate::tailnet::State,
     ) {
-        #[cfg(target_os = "linux")]
-        let (safe, panel) = if self.desktop_sidebar() == Some(true) {
-            let width = (safe.width() * 0.32).clamp(160.0, 280.0);
-            let panel = Rect::from_min_max(pos2(safe.right() - width, safe.top()), safe.max);
-            match desktop_sidebar_panel(ui, panel) {
-                Some(selector) => (
-                    Rect::from_min_max(safe.min, panel.left_bottom()),
-                    Some(selector),
-                ),
-                None => {
-                    self.desktop_sidebar_open = false;
-                    (safe, None)
-                }
-            }
-        } else {
-            (safe, None)
-        };
         let hosts = servers.connected_hosts();
         let hosts = hosts.as_slice();
         let header_height = if self.chat.is_some() { 50.0 } else { 49.0 };
@@ -1553,6 +1549,31 @@ impl Projects {
             }
         }
         if let Some(chat) = &mut self.chat {
+            let body = Rect::from_min_max(header.left_bottom(), safe.max);
+            #[cfg(target_os = "linux")]
+            let (body, selector, title_end) = {
+                let control = Rect::from_center_size(
+                    header.right_center() - vec2(27.0, 0.0),
+                    vec2(38.0, 34.0),
+                );
+                if desktop_sidebar_button(ui, control, self.desktop_sidebar_open) {
+                    self.desktop_sidebar_open = !self.desktop_sidebar_open;
+                }
+                let mut chat_body = body;
+                let mut selector = None;
+                if self.desktop_sidebar_open {
+                    let width = (body.width() * 0.32).clamp(160.0, 280.0);
+                    let panel =
+                        Rect::from_min_max(pos2(body.right() - width, body.top()), body.max);
+                    selector = desktop_sidebar_panel(ui, panel);
+                    if selector.is_some() {
+                        chat_body.max.x = panel.left();
+                    } else {
+                        self.desktop_sidebar_open = false;
+                    }
+                }
+                (chat_body, selector, control.left() - 6.0)
+            };
             let online = hosts.iter().any(|(id, _)| id == &chat.selected.host);
             let key = chat.selected.key();
             #[cfg(target_os = "android")]
@@ -1566,7 +1587,7 @@ impl Projects {
                     draft.text.clone(),
                     egui::TextStyle::Body.resolve(ui.style()),
                     Color32::WHITE,
-                    (safe.width() - 64.0).max(1.0),
+                    (body.width() - 64.0).max(1.0),
                 )
                 .size()
                 .y;
@@ -1587,15 +1608,12 @@ impl Projects {
                 );
                 (Some(selector), selector.left() - 6.0)
             };
-            #[cfg(target_os = "linux")]
-            let (selector, title_end) = (panel, header.right() - 8.0);
             let title = Rect::from_min_max(
                 header.min + vec2(91.0, 0.0),
                 pos2(title_end, header.bottom()),
             );
             project_identity(ui, title, chat);
             let selector_popup = desktop_selector(ui, selector, chat, draft, online, desktops);
-            let body = Rect::from_min_max(pos2(safe.left(), header.bottom()), safe.max);
             ui.scope_builder(
                 UiBuilder::new()
                     .max_rect(body)
@@ -2869,6 +2887,39 @@ fn paint_header_label(ui: &Ui, rect: Rect, label: &str, size: f32, color: Color3
         galley,
         color,
     );
+}
+
+#[cfg(target_os = "linux")]
+fn desktop_sidebar_button(ui: &mut Ui, rect: Rect, open: bool) -> bool {
+    let label = if open {
+        "Hide desktops sidebar"
+    } else {
+        "Show desktops sidebar"
+    };
+    let response = ui.interact(
+        rect,
+        ui.scope_id().with("desktop-sidebar-toggle"),
+        egui::Sense::click(),
+    );
+    response.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, true, open, label));
+    if open || response.hovered() || response.has_focus() {
+        ui.painter()
+            .rect_filled(rect, 0.0, Color32::from_rgb(46, 42, 49));
+    }
+    let stroke = Stroke::new(
+        1.35,
+        if open {
+            SIDEBAR_ACCENT
+        } else {
+            ui.visuals().text_color()
+        },
+    );
+    let glyph = Rect::from_center_size(rect.center(), vec2(16.0, 12.0));
+    ui.painter()
+        .rect_stroke(glyph, 0.0, stroke, egui::StrokeKind::Inside);
+    ui.painter()
+        .vline(glyph.right() - 5.0, glyph.y_range(), stroke);
+    response.on_hover_text(label).clicked()
 }
 
 #[cfg(target_os = "linux")]
@@ -4954,7 +5005,7 @@ mod desktop_sidebar_tests {
     use egui::{Event, Modifiers, PointerButton, RawInput, Shape};
 
     #[test]
-    fn titlebar_toggle_and_selector_work_independently() {
+    fn chat_header_toggle_and_selector_work_independently() {
         let ctx = egui::Context::default();
         let screen = Rect::from_min_size(egui::Pos2::ZERO, vec2(1160.0, 760.0));
         let mut projects = Projects::new(None);
@@ -4981,17 +5032,7 @@ mod desktop_sidebar_tests {
                         screen.min,
                         vec2(screen.width(), crate::linux::window_tabs::HEIGHT),
                     );
-                    let actions = crate::linux::window_tabs::show(
-                        ui,
-                        bar,
-                        projects.tabs(),
-                        true,
-                        false,
-                        projects.desktop_sidebar(),
-                    );
-                    if actions.toggle_desktops {
-                        projects.toggle_desktop_sidebar();
-                    }
+                    crate::linux::window_tabs::show(ui, bar, projects.tabs(), true, false);
                     projects.show(
                         ui,
                         Rect::from_min_max(bar.left_bottom(), screen.max),
@@ -5021,11 +5062,12 @@ mod desktop_sidebar_tests {
             draw(vec![button(false)])
         };
         assert!(!shows(draw(vec![]), "Desktops"));
-        assert!(shows(click(&mut draw, pos2(1019.0, 20.0)), "Desktops"));
-        let _ = click(&mut draw, pos2(1000.0, 135.0));
+        assert!(!shows(click(&mut draw, pos2(1019.0, 20.0)), "Desktops"));
+        assert!(shows(click(&mut draw, pos2(1133.0, 65.0)), "Desktops"));
+        let _ = click(&mut draw, pos2(1000.0, 185.0));
         assert!(shows(draw(vec![]), "Refresh desktops"));
-        assert!(!shows(click(&mut draw, pos2(1133.0, 65.0)), "Desktops"));
-        assert!(shows(click(&mut draw, pos2(1019.0, 20.0)), "Desktops"));
+        assert!(!shows(click(&mut draw, pos2(1133.0, 115.0)), "Desktops"));
+        assert!(shows(click(&mut draw, pos2(1133.0, 65.0)), "Desktops"));
         assert!(!shows(draw(vec![]), "Refresh desktops"));
     }
 }
