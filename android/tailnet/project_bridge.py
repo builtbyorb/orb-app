@@ -90,22 +90,46 @@ def chat_media(pid, media_id):
     return read_chat_image(RUNNER / "media", [pid, media_id])
 
 
-def artifact_parts(url):
-    prefix = "/mnt/data/"
-    path = unquote(url.split("#", 1)[0].split("?", 1)[0], errors="strict")
-    if not path.startswith(prefix):
-        raise ValueError("Invalid image reference.")
-    parts = path[len(prefix):].split("/")
+def checked_parts(relative, error):
+    parts = relative.split("/")
     if any(part in ("", ".", "..") or "\0" in part for part in parts):
-        raise ValueError("Invalid image reference.")
+        raise ValueError(error)
     return parts
 
 
-def chat_artifact(url):
-    parts = artifact_parts(url)
+def artifact_url_path(url):
+    return unquote(url.split("#", 1)[0].split("?", 1)[0], errors="strict")
+
+
+def artifact_parts(url):
+    prefix = "/mnt/data/"
+    path = artifact_url_path(url)
+    if not path.startswith(prefix):
+        raise ValueError("Invalid attachment reference.")
+    return checked_parts(path[len(prefix):], "Invalid image reference.")
+
+
+def chat_artifact(url, pid=None):
+    path = artifact_url_path(url)
+    base = ARTIFACTS
+    if path.startswith("/mnt/data/"):
+        parts = artifact_parts(url)
+    else:
+        if not pid or not PROJECT.fullmatch(pid):
+            raise ValueError("Invalid image reference.")
+        db_path = (RUNNER / "runner.sqlite").as_uri()
+        with closing(sqlite3.connect(db_path + "?mode=ro", uri=True, timeout=3)) as db:
+            project = db.execute("SELECT root FROM projects WHERE pid=?", (pid,)).fetchone()
+        if not project:
+            raise ValueError("Open the project chat before previewing this image.")
+        base = pathlib.Path(project[0])
+        prefix = str(base).rstrip("/") + "/"
+        if prefix == "/" or not base.is_absolute() or not path.startswith(prefix):
+            raise ValueError("This image is outside the project folder.")
+        parts = checked_parts(path[len(prefix):], "Invalid project image reference.")
     if pathlib.Path(parts[-1]).suffix.lower() not in (".png", ".jpg", ".jpeg", ".webp", ".gif"):
         raise ValueError("This image format is unsupported.")
-    return read_chat_image(ARTIFACTS, parts)
+    return read_chat_image(base, parts)
 
 
 def chat_attachment(url, preview=False):
@@ -697,7 +721,7 @@ def main():
     if mode in ("chat_media", "chat_artifact"):
         try:
             emit(chat_media(req["pid"], req["id"]) if mode == "chat_media"
-                 else chat_artifact(req["url"]))
+                 else chat_artifact(req["url"], req.get("pid")))
         except OSError:
             emit(dict(error="This image is unavailable on the server."))
         return

@@ -711,8 +711,8 @@ impl Chat {
 
     fn request_image(&mut self, ctx: &egui::Context, id: String) {
         let host = self.selected.host.clone();
-        let request = if id.starts_with("/mnt/data/") {
-            json!({"mode":"chat_artifact","url":id})
+        let request = if absolute_image_path(&id) {
+            json!({"mode":"chat_artifact","url":id,"pid":self.selected.project.pid})
         } else {
             json!({"mode":"chat_media","pid":self.selected.project.pid,"id":id})
         };
@@ -4603,6 +4603,10 @@ fn responsive_markdown(ui: &mut Ui, markdown: &mut egui_commonmark::CommonMarkCa
 }
 
 // Match Pip's chat line breaks and linkify bare web URLs outside Markdown links and code.
+fn absolute_image_path(path: &str) -> bool {
+    path.starts_with('/') && !path.starts_with("//")
+}
+
 fn artifact_image(path: &str) -> bool {
     let filename = path.split(['?', '#']).next().unwrap_or(path);
     filename.rsplit_once('.').is_some_and(|(_, suffix)| {
@@ -4617,7 +4621,7 @@ fn prepare_markdown(source: &str) -> ChatMarkdown {
     use pulldown_cmark::{
         Event, LinkType, Options, Parser, Tag, TagEnd, utils::TextMergeWithOffset,
     };
-    if !source.contains(['\n', '!']) && !source.contains("http") && !source.contains("/mnt/data/") {
+    if !source.contains(['\n', '!', '[']) && !source.contains("http") {
         return ChatMarkdown {
             text: source.to_owned(),
             images: Vec::new(),
@@ -4642,13 +4646,17 @@ fn prepare_markdown(source: &str) -> ChatMarkdown {
                     .strip_prefix("sandbox:")
                     .or_else(|| dest_url.strip_prefix("file://"))
                     .unwrap_or(&dest_url);
-                if path.starts_with("/mnt/data/") {
+                if absolute_image_path(path) {
                     out.push_str(&source[at..span.start]);
                     at = span.end;
-                    if artifact_image(path) && !images.iter().any(|image| image == path) {
+                    if (artifact_image(path) || !path.starts_with("/mnt/data/"))
+                        && !images.iter().any(|image| image == path)
+                    {
                         images.push(path.to_owned());
                     }
-                    if !attachments.iter().any(|file| file == path) {
+                    if path.starts_with("/mnt/data/")
+                        && !attachments.iter().any(|file| file == path)
+                    {
                         attachments.push(path.to_owned());
                     }
                 } else if link_type == LinkType::Inline
@@ -4670,7 +4678,7 @@ fn prepare_markdown(source: &str) -> ChatMarkdown {
                     .strip_prefix("sandbox:")
                     .or_else(|| dest_url.strip_prefix("file://"))
                     .unwrap_or(&dest_url);
-                if path.starts_with("/mnt/data/")
+                if absolute_image_path(path)
                     && artifact_image(path)
                     && !images.iter().any(|image| image == path)
                 {
@@ -4921,6 +4929,23 @@ fn decode_image_limited(
         [rgba.width() as usize, rgba.height() as usize],
         rgba.as_raw(),
     ))
+}
+
+#[cfg(test)]
+#[test]
+fn previews_markdown_images_from_the_project_folder() {
+    let path = "/home/example/My%20Project/assets/sandy-shore-preview.png";
+    let result = prepare_markdown(&format!(
+        "Added a sandy edge.\n\n![Island with sandy edge]({path})"
+    ));
+    assert_eq!(result.images, [path]);
+    assert_eq!(result.text.trim(), "Added a sandy edge.");
+    assert!(result.attachments.is_empty());
+
+    let result = prepare_markdown(&format!("[Screenshot](file://{path})"));
+    assert_eq!(result.images, [path]);
+    let result = prepare_markdown("![Island](https://example.com/screenshot.png)");
+    assert!(result.images.is_empty());
 }
 
 #[cfg(all(test, target_os = "linux"))]

@@ -1,7 +1,9 @@
 import base64
+from contextlib import closing
 import json
 import os
 from pathlib import Path
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -32,6 +34,37 @@ class ChatMediaTest(unittest.TestCase):
                     bridge.chat_artifact("/etc/private.png")
                 with self.assertRaises(OSError):
                     bridge.chat_artifact("/mnt/data/outside.png")
+
+    def test_previews_registered_project_images_without_following_paths_outside_it(self):
+        png = (ANDROID / "res/mipmap-hdpi/ic_launcher.png").read_bytes()
+        pid = str(uuid.uuid4())
+        with tempfile.TemporaryDirectory() as temp:
+            home = Path(temp)
+            project, runner = home / "project folder", home / "pip-runner"
+            project.mkdir()
+            runner.mkdir()
+            (project / "sandy shore.png").write_bytes(png)
+            (home / "outside.png").write_bytes(png)
+            (project / "symlink.png").symlink_to(home / "outside.png")
+            with closing(sqlite3.connect(runner / "runner.sqlite")) as db, db:
+                db.execute("CREATE TABLE projects(pid TEXT PRIMARY KEY, root TEXT)")
+                db.execute("INSERT INTO projects VALUES (?, ?)", (pid, str(project)))
+
+            def preview(url, project_id=pid):
+                response = subprocess.check_output(
+                    [sys.executable, ANDROID / "tailnet/project_bridge.py"],
+                    input=json.dumps(dict(mode="chat_artifact", pid=project_id, url=url)),
+                    text=True, env={**os.environ, "XDG_DATA_HOME": temp}, timeout=5,
+                )
+                return json.loads(response)
+
+            result = preview(str(project / "sandy shore.png").replace(" ", "%20"))
+            self.assertEqual(base64.b64decode(result["image"]), png)
+            self.assertIn("outside the project", preview(str(home / "outside.png"))["error"])
+            self.assertIn("Invalid project image", preview(f"{project}/%2e%2e/outside.png")["error"])
+            self.assertIn("unavailable", preview(str(project / "symlink.png"))["error"])
+            self.assertIn("unavailable", preview(str(project / "deleted.png"))["error"])
+            self.assertIn("Open the project chat", preview(str(project / "sandy shore.png"), str(uuid.uuid4()))["error"])
 
     def test_replays_an_archived_png_without_a_running_service(self):
         project, image_id, missing_project, symlink_id, large_id = (
