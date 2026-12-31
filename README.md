@@ -20,7 +20,7 @@ Orb stores window navigation in `${XDG_CONFIG_HOME:-~/.config}/orb` and local da
 
 Files linked by Codex appear beneath the reply. Open images in the gallery, use **Preview** for video, audio, PDFs, and common text files, or choose **Save file**. Animated GIFs play in the gallery. Android uses the system save dialog. Linux saves to the configured Downloads folder.
 
-On Arch Linux, media preview uses `python-gobject`, `gtk3`, and `webkit2gtk-4.1` with GStreamer codec plugins for the file format. PDF preview uses `poppler` and the GTK viewer.
+On Linux, audio attachments play directly in chat with play, pause, and seek controls. On Arch Linux, media preview uses `python-gobject`, `gtk3`, and `webkit2gtk-4.1` with GStreamer codec plugins for the file format. PDF preview uses `poppler` and the GTK viewer.
 
 ## Using Orb on more than one device
 

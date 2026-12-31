@@ -496,6 +496,8 @@ struct Chat {
     pending: Option<(u64, String, Vec<String>)>,
     attempt: Option<(String, bool, Vec<String>, String)>,
     attachment_dir: Option<PathBuf>,
+    #[cfg(target_os = "linux")]
+    inline_audio: attachments::Audio,
     pick_files: bool,
     viewer_wait: Option<(String, Instant)>,
     inventory_requested: bool,
@@ -538,6 +540,8 @@ impl Chat {
             pending: None,
             attempt: None,
             attachment_dir,
+            #[cfg(target_os = "linux")]
+            inline_audio: attachments::Audio::default(),
             pick_files: false,
             viewer_wait: None,
             inventory_requested: false,
@@ -1042,6 +1046,8 @@ pub(super) struct Projects {
     composer: crate::composer_input::NativeComposer,
     #[cfg(target_os = "linux")]
     picker: linux_input::Picker,
+    #[cfg(target_os = "linux")]
+    desktop_sidebar_open: bool,
     composer_rect: Option<(Rect, bool)>,
 }
 
@@ -1083,6 +1089,8 @@ impl Projects {
             composer: crate::composer_input::NativeComposer::default(),
             #[cfg(target_os = "linux")]
             picker: linux_input::Picker::default(),
+            #[cfg(target_os = "linux")]
+            desktop_sidebar_open: false,
             composer_rect: None,
         }
     }
@@ -1458,6 +1466,16 @@ impl Projects {
         }
     }
 
+    #[cfg(target_os = "linux")]
+    pub(super) fn desktop_sidebar(&self) -> Option<bool> {
+        self.chat.as_ref().map(|_| self.desktop_sidebar_open)
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(super) fn toggle_desktop_sidebar(&mut self) {
+        self.desktop_sidebar_open = !self.desktop_sidebar_open;
+    }
+
     pub fn show(
         &mut self,
         ui: &mut Ui,
@@ -1468,6 +1486,23 @@ impl Projects {
         servers: &crate::servers::Servers,
         network: crate::tailnet::State,
     ) {
+        #[cfg(target_os = "linux")]
+        let (safe, panel) = if self.desktop_sidebar() == Some(true) {
+            let width = (safe.width() * 0.32).clamp(160.0, 280.0);
+            let panel = Rect::from_min_max(pos2(safe.right() - width, safe.top()), safe.max);
+            match desktop_sidebar_panel(ui, panel) {
+                Some(selector) => (
+                    Rect::from_min_max(safe.min, panel.left_bottom()),
+                    Some(selector),
+                ),
+                None => {
+                    self.desktop_sidebar_open = false;
+                    (safe, None)
+                }
+            }
+        } else {
+            (safe, None)
+        };
         let hosts = servers.connected_hosts();
         let hosts = hosts.as_slice();
         let header_height = if self.chat.is_some() { 50.0 } else { 49.0 };
@@ -1543,14 +1578,20 @@ impl Projects {
                 draft.attachments.len(),
                 draft.text.len(),
             );
-            let width = (safe.width() * 0.32).clamp(82.0, 142.0);
-            let selector = Rect::from_min_size(
-                header.right_center() - vec2(width + 8.0, 17.0),
-                vec2(width, 34.0),
-            );
+            #[cfg(target_os = "android")]
+            let (selector, title_end) = {
+                let width = (safe.width() * 0.32).clamp(82.0, 142.0);
+                let selector = Rect::from_min_size(
+                    header.right_center() - vec2(width + 8.0, 17.0),
+                    vec2(width, 34.0),
+                );
+                (Some(selector), selector.left() - 6.0)
+            };
+            #[cfg(target_os = "linux")]
+            let (selector, title_end) = (panel, header.right() - 8.0);
             let title = Rect::from_min_max(
                 header.min + vec2(91.0, 0.0),
-                pos2(selector.left() - 6.0, header.bottom()),
+                pos2(title_end, header.bottom()),
             );
             project_identity(ui, title, chat);
             let selector_popup = desktop_selector(ui, selector, chat, draft, online, desktops);
@@ -2830,9 +2871,62 @@ fn paint_header_label(ui: &Ui, rect: Rect, label: &str, size: f32, color: Color3
     );
 }
 
+#[cfg(target_os = "linux")]
+fn desktop_sidebar_panel(ui: &mut Ui, panel: Rect) -> Option<Rect> {
+    let inset = 14.0;
+    let header = Rect::from_min_size(
+        panel.min + vec2(inset, 0.0),
+        vec2(panel.width() - 2.0 * inset, 50.0),
+    );
+    let close_rect =
+        Rect::from_center_size(header.right_center() - vec2(13.0, 0.0), vec2(30.0, 34.0));
+    let close = ui.interact(
+        close_rect,
+        ui.scope_id().with("close-desktop-sidebar"),
+        egui::Sense::click(),
+    );
+    close.widget_info(|| {
+        egui::WidgetInfo::labeled(egui::Role::Button, true, "Close desktops sidebar")
+    });
+    let close = close.on_hover_text("Close desktops sidebar");
+    if close.clicked() {
+        return None;
+    }
+    let painter = ui.painter();
+    let border = Stroke::new(1.0, Color32::from_rgb(57, 54, 62));
+    painter.rect_filled(panel, 0.0, Color32::from_rgb(22, 22, 27));
+    painter.vline(panel.left(), panel.y_range(), border);
+    painter.text(
+        header.left_center(),
+        egui::Align2::LEFT_CENTER,
+        "Desktops",
+        egui::FontId::proportional(17.0),
+        ui.visuals().strong_text_color(),
+    );
+    painter.hline(header.x_range(), header.bottom(), border);
+    if close.hovered() || close.has_focus() {
+        painter.rect_filled(close_rect, 0.0, Color32::from_gray(42));
+    }
+    let c = close_rect.center();
+    let ink = Stroke::new(1.4, ui.visuals().text_color());
+    painter.line_segment([c - vec2(4.0, 4.0), c + vec2(4.0, 4.0)], ink);
+    painter.line_segment([c + vec2(-4.0, 4.0), c + vec2(4.0, -4.0)], ink);
+    ui.painter().text(
+        header.left_bottom() + vec2(0.0, 17.0),
+        egui::Align2::LEFT_CENTER,
+        "Desktop",
+        egui::FontId::proportional(13.0),
+        ui.visuals().text_color(),
+    );
+    Some(Rect::from_min_size(
+        header.left_bottom() + vec2(0.0, 30.0),
+        vec2(header.width(), 36.0),
+    ))
+}
+
 fn desktop_selector(
     ui: &mut Ui,
-    rect: Rect,
+    rect: Option<Rect>,
     chat: &mut Chat,
     draft: &mut Draft,
     online: bool,
@@ -2850,112 +2944,139 @@ fn desktop_selector(
         .find(|item| Some(&item.id) == draft.desktop.as_ref());
     let mut target = draft.desktop.clone();
     let mut open = false;
-    let label = selected.map_or("Desktop", |item| item.name.as_str());
-    let button = ui.interact(
-        rect,
-        ui.scope_id().with("project-desktop"),
-        egui::Sense::click(),
-    );
-    button.widget_info(|| {
-        egui::WidgetInfo::labeled(
-            egui::Role::Button,
-            ui.is_enabled(),
-            format!("Desktop · {label}"),
-        )
-    });
-    if button.hovered() || button.has_focus() {
-        ui.painter().rect_filled(rect, 0.0, Color32::from_gray(40));
+    let button_id = ui.scope_id().with("project-desktop");
+    if rect.is_none() {
+        egui::Popup::close_id(ui.ctx(), button_id.with("popup"));
     }
-    ui.painter().rect_stroke(
-        rect,
-        0.0,
-        Stroke::new(1.0, Color32::from_gray(64)),
-        egui::StrokeKind::Inside,
-    );
-    let stroke = Stroke::new(1.35, SIDEBAR_ACCENT);
-    let monitor = Rect::from_center_size(rect.left_center() + vec2(12.0, -2.0), vec2(12.0, 9.0));
-    ui.painter()
-        .rect_stroke(monitor, 1.0, stroke, egui::StrokeKind::Inside);
-    ui.painter().line_segment(
-        [
-            monitor.center_bottom(),
-            monitor.center_bottom() + vec2(0.0, 3.0),
-        ],
-        stroke,
-    );
-    ui.painter().line_segment(
-        [
-            monitor.center_bottom() + vec2(-3.0, 3.0),
-            monitor.center_bottom() + vec2(3.0, 3.0),
-        ],
-        stroke,
-    );
-    paint_chevron(
-        ui,
-        rect.right_center() - vec2(10.0, 0.0),
-        ui.visuals().text_color(),
-    );
-    paint_toolbar_label(
-        ui,
-        Rect::from_min_max(rect.min + vec2(21.0, 0.0), rect.max - vec2(16.0, 0.0)),
-        label,
-        None,
-        egui::Align2::LEFT_CENTER,
-    );
-    let popup = egui::Popup::menu(&button)
-        .align(egui::RectAlign::BOTTOM_END)
-        .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
-        .width(180.0)
-        .frame(square_popup_frame(ui))
-        .show(|ui| {
-            ui.add_enabled_ui(chat.tool.is_none(), |ui| {
-                let max_height = (ui.ctx().content_rect().height() / 3.0).min(210.0);
-                let picked = egui::ScrollArea::vertical()
-                    .max_height(max_height)
-                    .show(ui, |ui| {
-                        let mut picked = ui
-                            .selectable_value(&mut target, None, "No desktop")
-                            .clicked();
-                        for item in &inventory.items {
-                            picked |= ui
-                                .selectable_value(&mut target, Some(item.id.clone()), &item.name)
-                                .clicked();
-                        }
-                        picked
-                    })
-                    .inner;
-                if picked {
-                    ui.close();
-                }
-            });
-            ui.separator();
-            if let Some(item) = selected {
-                let label = if item.state == "running" {
-                    "Open viewer"
+    let popup = rect.and_then(|rect| {
+        let label = selected.map_or(
+            if cfg!(target_os = "linux") {
+                "No desktop"
+            } else {
+                "Desktop"
+            },
+            |item| item.name.as_str(),
+        );
+        let button = ui.interact(rect, button_id, egui::Sense::click());
+        button.widget_info(|| {
+            egui::WidgetInfo::labeled(
+                egui::Role::Button,
+                ui.is_enabled(),
+                format!("Desktop · {label}"),
+            )
+        });
+        let expanded = cfg!(target_os = "linux") && egui::Popup::menu(&button).is_open();
+        if button.hovered() || button.has_focus() || expanded {
+            ui.painter().rect_filled(rect, 0.0, Color32::from_gray(40));
+        }
+        ui.painter().rect_stroke(
+            rect,
+            0.0,
+            Stroke::new(
+                1.0,
+                if expanded {
+                    SIDEBAR_ACCENT
                 } else {
-                    "Start and open viewer"
-                };
-                open = ui
-                    .add_enabled(online && inventory.state != "working", Button::new(label))
-                    .clicked();
-                if open {
-                    ui.close();
+                    Color32::from_gray(64)
+                },
+            ),
+            egui::StrokeKind::Inside,
+        );
+        let stroke = Stroke::new(1.35, SIDEBAR_ACCENT);
+        let monitor =
+            Rect::from_center_size(rect.left_center() + vec2(12.0, -2.0), vec2(12.0, 9.0));
+        ui.painter()
+            .rect_stroke(monitor, 1.0, stroke, egui::StrokeKind::Inside);
+        ui.painter().line_segment(
+            [
+                monitor.center_bottom(),
+                monitor.center_bottom() + vec2(0.0, 3.0),
+            ],
+            stroke,
+        );
+        ui.painter().line_segment(
+            [
+                monitor.center_bottom() + vec2(-3.0, 3.0),
+                monitor.center_bottom() + vec2(3.0, 3.0),
+            ],
+            stroke,
+        );
+        let chevron = rect.right_center() - vec2(10.0, 0.0);
+        if expanded {
+            ui.painter().add(egui::Shape::line(
+                vec![
+                    chevron + vec2(-3.5, 1.5),
+                    chevron + vec2(0.0, -2.0),
+                    chevron + vec2(3.5, 1.5),
+                ],
+                Stroke::new(1.4, ui.visuals().text_color()),
+            ));
+        } else {
+            paint_chevron(ui, chevron, ui.visuals().text_color());
+        }
+        paint_toolbar_label(
+            ui,
+            Rect::from_min_max(rect.min + vec2(21.0, 0.0), rect.max - vec2(16.0, 0.0)),
+            label,
+            None,
+            egui::Align2::LEFT_CENTER,
+        );
+        egui::Popup::menu(&button)
+            .align(egui::RectAlign::BOTTOM_END)
+            .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+            .width(if cfg!(target_os = "linux") {
+                rect.width()
+            } else {
+                180.0
+            })
+            .frame(square_popup_frame(ui))
+            .show(|ui| {
+                ui.add_enabled_ui(chat.tool.is_none(), |ui| {
+                    let max_height = (ui.ctx().content_rect().height() / 3.0).min(210.0);
+                    let picked = egui::ScrollArea::vertical()
+                        .max_height(max_height)
+                        .show(ui, |ui| {
+                            let mut picked = desktop_option(ui, &mut target, None, "No desktop");
+                            for item in &inventory.items {
+                                picked |=
+                                    desktop_option(ui, &mut target, Some(&item.id), &item.name);
+                            }
+                            picked
+                        })
+                        .inner;
+                    if picked {
+                        ui.close();
+                    }
+                });
+                ui.separator();
+                if let Some(item) = selected {
+                    let label = if item.state == "running" {
+                        "Open viewer"
+                    } else {
+                        "Start and open viewer"
+                    };
+                    open = ui
+                        .add_enabled(online && inventory.state != "working", Button::new(label))
+                        .clicked();
+                    if open {
+                        ui.close();
+                    }
                 }
-            }
-            if ui
-                .add_enabled(online, Button::new("Refresh desktops"))
-                .clicked()
-            {
-                desktops::request(host, &json!({"op":"list"}));
-            }
-            if inventory.state == "working" {
-                ui.weak("Loading desktops…");
-            }
-            if inventory.state == "error" {
-                ui.weak(&inventory.message);
-            }
-        })
-        .map(|popup| popup.response.rect);
+                if ui
+                    .add_enabled(online, Button::new("Refresh desktops"))
+                    .clicked()
+                {
+                    desktops::request(host, &json!({"op":"list"}));
+                }
+                if inventory.state == "working" {
+                    ui.weak("Loading desktops…");
+                }
+                if inventory.state == "error" {
+                    ui.weak(&inventory.message);
+                }
+            })
+            .map(|popup| popup.response.rect)
+    });
     if target != draft.desktop {
         draft.desktop = target;
         draft.permission = Permission::Read;
@@ -2984,6 +3105,35 @@ fn desktop_selector(
         }
     }
     popup
+}
+
+fn desktop_option(
+    ui: &mut Ui,
+    target: &mut Option<String>,
+    choice: Option<&str>,
+    label: &str,
+) -> bool {
+    let selected = target.as_deref() == choice;
+    let mut response = if cfg!(target_os = "linux") {
+        let mut row = Button::selectable(selected, ())
+            .left_text(label)
+            .truncate()
+            .corner_radius(0)
+            .min_size(vec2(ui.available_width(), 27.0));
+        if selected {
+            row = row.right_text(RichText::new("✓").color(SIDEBAR_ACCENT));
+        }
+        ui.add(row)
+    } else {
+        ui.selectable_label(selected, label)
+    };
+    if response.clicked() {
+        *target = choice.map(str::to_owned);
+        response.mark_changed();
+        true
+    } else {
+        false
+    }
 }
 
 fn chat_view(
@@ -3117,6 +3267,8 @@ fn chat_view(
         }
     }
     attachments::show_error(ui);
+    #[cfg(target_os = "linux")]
+    chat.inline_audio.poll(ui.ctx());
     let mut preview = None;
     if !chat.joined
         && busy
@@ -3808,6 +3960,8 @@ fn render_visible_messages(
                         &chat.selected.host,
                         path,
                         chat.attachment_dir.as_deref(),
+                        #[cfg(target_os = "linux")]
+                        &mut chat.inline_audio,
                     );
                 }
                 for path in &formatted.images {
@@ -4767,4 +4921,86 @@ fn decode_image_limited(
         [rgba.width() as usize, rgba.height() as usize],
         rgba.as_raw(),
     ))
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod desktop_sidebar_tests {
+    use super::*;
+    use egui::{Event, Modifiers, PointerButton, RawInput, Shape};
+
+    #[test]
+    fn titlebar_toggle_and_selector_work_independently() {
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(egui::Pos2::ZERO, vec2(1160.0, 760.0));
+        let mut projects = Projects::new(None);
+        projects.select(Some(Selection {
+            host: "fixture".into(),
+            label: "Preview".into(),
+            project: Project {
+                pid: "fixture".into(),
+                name: "Orb Studios".into(),
+                root: "/tmp".into(),
+            },
+        }));
+        let mut desktops = desktops::Desktops::default();
+        let servers = crate::servers::Servers::new(None);
+        let mut draw = |events| {
+            ctx.run_ui(
+                RawInput {
+                    screen_rect: Some(screen),
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    let bar = Rect::from_min_size(
+                        screen.min,
+                        vec2(screen.width(), crate::linux::window_tabs::HEIGHT),
+                    );
+                    let actions = crate::linux::window_tabs::show(
+                        ui,
+                        bar,
+                        projects.tabs(),
+                        true,
+                        false,
+                        projects.desktop_sidebar(),
+                    );
+                    if actions.toggle_desktops {
+                        projects.toggle_desktop_sidebar();
+                    }
+                    projects.show(
+                        ui,
+                        Rect::from_min_max(bar.left_bottom(), screen.max),
+                        false,
+                        &mut false,
+                        &mut desktops,
+                        &servers,
+                        crate::tailnet::State::Disconnected,
+                    );
+                },
+            )
+        };
+        let shows = |output: egui::FullOutput, text| {
+            output.shapes.into_iter().any(|clip| match clip.shape {
+                Shape::Text(shape) => shape.galley.text() == text,
+                _ => false,
+            })
+        };
+        let click = |draw: &mut dyn FnMut(Vec<Event>) -> egui::FullOutput, pos| {
+            let button = |pressed| Event::PointerButton {
+                pos,
+                button: PointerButton::Primary,
+                pressed,
+                modifiers: Modifiers::NONE,
+            };
+            let _ = draw(vec![Event::PointerMoved(pos), button(true)]);
+            draw(vec![button(false)])
+        };
+        assert!(!shows(draw(vec![]), "Desktops"));
+        assert!(shows(click(&mut draw, pos2(1019.0, 20.0)), "Desktops"));
+        let _ = click(&mut draw, pos2(1000.0, 135.0));
+        assert!(shows(draw(vec![]), "Refresh desktops"));
+        assert!(!shows(click(&mut draw, pos2(1133.0, 65.0)), "Desktops"));
+        assert!(shows(click(&mut draw, pos2(1019.0, 20.0)), "Desktops"));
+        assert!(!shows(draw(vec![]), "Refresh desktops"));
+    }
 }

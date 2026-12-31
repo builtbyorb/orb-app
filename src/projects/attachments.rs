@@ -1,3 +1,9 @@
+#[cfg(target_os = "linux")]
+#[path = "inline_audio.rs"]
+mod inline_audio;
+#[cfg(target_os = "linux")]
+pub(super) use inline_audio::Audio;
+
 use super::{Stream, Value, json};
 use base64::Engine;
 use eframe::egui;
@@ -9,7 +15,13 @@ use std::{
     time::{Duration, Instant},
 };
 
-pub(super) fn card(ui: &mut egui::Ui, host: &str, path: &str, directory: Option<&Path>) {
+pub(super) fn card(
+    ui: &mut egui::Ui,
+    host: &str,
+    path: &str,
+    directory: Option<&Path>,
+    #[cfg(target_os = "linux")] audio: &mut Audio,
+) {
     let id = ui.scope_id().with(("artifact-download", path));
     let preview_id = id.with("text-preview");
     let extension = path
@@ -41,6 +53,15 @@ pub(super) fn card(ui: &mut egui::Ui, host: &str, path: &str, directory: Option<
         }
         if let Some(directory) = directory {
             let status = ui.ctx().data(|data| data.get_temp::<String>(id));
+            #[cfg(target_os = "linux")]
+            let media = if media == Some("audio") {
+                if let Some(extension) = extension.as_deref() {
+                    audio.show(ui, host, path, directory, extension);
+                }
+                None
+            } else {
+                media
+            };
             if let (Some(kind), Some(extension)) = (media, extension.as_deref())
                 && ui
                     .add_enabled(

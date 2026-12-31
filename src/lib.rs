@@ -1287,7 +1287,15 @@ impl eframe::App for Orb {
                         self.projects.tabs(),
                         self.page == Page::Projects,
                         self.page == Page::Home,
+                        if self.page == Page::Projects && self.desktops.viewer.is_none() {
+                            self.projects.desktop_sidebar()
+                        } else {
+                            None
+                        },
                     );
+                    if actions.toggle_desktops {
+                        self.projects.toggle_desktop_sidebar();
+                    }
                     if actions.home {
                         self.desktops.viewer = None;
                         self.page = Page::Home;

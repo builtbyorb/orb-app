@@ -18,6 +18,7 @@ pub(crate) struct Actions {
     pub(crate) browse: bool,
     pub(crate) focus: Option<usize>,
     pub(crate) close: Option<usize>,
+    pub(crate) toggle_desktops: bool,
 }
 
 pub(crate) fn show<'a>(
@@ -26,6 +27,7 @@ pub(crate) fn show<'a>(
     tabs: impl ExactSizeIterator<Item = (&'a str, &'a str, bool)>,
     projects_visible: bool,
     home_visible: bool,
+    desktop_sidebar: Option<bool>,
 ) -> Actions {
     let mut actions = Actions::default();
     let key_target = ui.input_mut(|input| numbered_tab(&mut input.events, tabs.len()));
@@ -41,16 +43,19 @@ pub(crate) fn show<'a>(
         )
     });
     let controls_width = if fullscreen { 0.0 } else { 3.0 * CONTROL_WIDTH };
+    let panel_width = if desktop_sidebar.is_some() {
+        CONTROL_WIDTH + 8.0
+    } else {
+        0.0
+    };
+    let drag_end = bar.right() - controls_width - panel_width;
     let home = Rect::from_min_size(bar.min + vec2(1.0, 3.0), vec2(97.0, TAB_HEIGHT));
     actions.home = home_tab(ui, home, home_visible);
     let tab_area = Rect::from_min_max(
         pos2(home.right(), home.top()),
         pos2(
-            bar.right()
-                - controls_width
-                - ADD_WIDTH
-                - 2.0 * ADD_GAP
-                - if fullscreen { 0.0 } else { 64.0 },
+            (drag_end - ADD_WIDTH - 2.0 * ADD_GAP - if fullscreen { 0.0 } else { 64.0 })
+                .max(home.right()),
             home.bottom(),
         ),
     );
@@ -139,7 +144,7 @@ pub(crate) fn show<'a>(
     if !fullscreen {
         let drag = Rect::from_min_max(
             pos2(add.right() + ADD_GAP, bar.top() + 4.0),
-            pos2(bar.right() - controls_width, bar.bottom()),
+            pos2(drag_end, bar.bottom()),
         );
         let response = ui.interact(
             drag,
@@ -185,11 +190,50 @@ pub(crate) fn show<'a>(
             }
         }
     }
+    if let Some(open) = desktop_sidebar {
+        let control = Rect::from_min_size(
+            pos2(drag_end, bar.top() + 3.0),
+            vec2(CONTROL_WIDTH, HEIGHT - 6.0),
+        );
+        actions.toggle_desktops = desktop_sidebar_button(ui, control, open);
+        if !fullscreen {
+            ui.painter().vline(
+                control.right() + 4.0,
+                (bar.top() + 9.0)..=(bar.bottom() - 8.0),
+                Stroke::new(1.0, BORDER),
+            );
+        }
+    }
     if let Some(number) = key_target {
         actions.home = number == 0;
         actions.focus = number.checked_sub(1);
     }
     actions
+}
+
+fn desktop_sidebar_button(ui: &mut Ui, rect: Rect, open: bool) -> bool {
+    let label = if open {
+        "Hide desktops sidebar"
+    } else {
+        "Show desktops sidebar"
+    };
+    let response = ui.interact(
+        rect,
+        ui.scope_id().with("desktop-sidebar-toggle"),
+        Sense::click(),
+    );
+    response.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, true, open, label));
+    if open || response.hovered() || response.has_focus() {
+        ui.painter()
+            .rect_filled(rect, 0.0, Color32::from_rgb(46, 42, 49));
+    }
+    let stroke = Stroke::new(1.35, if open { SIDEBAR_ACCENT } else { SIDEBAR_TEXT });
+    let glyph = Rect::from_center_size(rect.center(), vec2(16.0, 12.0));
+    ui.painter()
+        .rect_stroke(glyph, 0.0, stroke, StrokeKind::Inside);
+    ui.painter()
+        .vline(glyph.right() - 5.0, glyph.y_range(), stroke);
+    response.on_hover_text(label).clicked()
 }
 
 fn numbered_tab(events: &mut Vec<Event>, project_count: usize) -> Option<usize> {
