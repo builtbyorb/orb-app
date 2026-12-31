@@ -111,6 +111,152 @@ public final class OrbActivity extends NativeActivity {
     private static native void enableTurnWatch(boolean enabled);
     private static native int checkFinishedTurns();
 
+    private static final int EXPORT_ORB_ATTACHMENT = 6117;
+    private java.io.File exportAttachment;
+
+    public void exportOrbAttachment(String path, String kind, String title) {
+        runOnUiThread(() -> {
+            java.io.File file = new java.io.File(path);
+            if (exportAttachment != null) {
+                file.delete();
+                Toast.makeText(this, "Finish saving the current attachment first.", Toast.LENGTH_LONG).show();
+                return;
+            }
+            String extension = android.webkit.MimeTypeMap.getFileExtensionFromUrl(Uri.encode(title));
+            String mime = android.webkit.MimeTypeMap.getSingleton().getMimeTypeFromExtension(
+                extension.toLowerCase(java.util.Locale.ROOT));
+            Intent save = new Intent(Intent.ACTION_CREATE_DOCUMENT);
+            save.addCategory(Intent.CATEGORY_OPENABLE);
+            save.setType(mime == null ? "application/octet-stream" : mime);
+            save.putExtra(Intent.EXTRA_TITLE, title);
+            exportAttachment = file;
+            try {
+                startActivityForResult(save, EXPORT_ORB_ATTACHMENT);
+            } catch (RuntimeException error) {
+                exportAttachment = null;
+                file.delete();
+                Toast.makeText(this, "Couldn’t open Android’s save dialog.", Toast.LENGTH_LONG).show();
+            }
+        });
+    }
+
+    public void previewOrbAttachment(String path, String kind, String title) {
+        runOnUiThread(() -> {
+            java.io.File file = new java.io.File(path);
+            Dialog dialog = new Dialog(this, android.R.style.Theme_Material_NoActionBar);
+            android.widget.LinearLayout content = new android.widget.LinearLayout(this);
+            content.setOrientation(android.widget.LinearLayout.VERTICAL);
+            android.widget.Button close = new android.widget.Button(this);
+            close.setText("Close · " + title);
+            close.setMaxLines(1);
+            close.setOnClickListener(view -> dialog.dismiss());
+            content.addView(close);
+            dialog.setContentView(content);
+            if (kind.equals("pdf")) {
+                showOrbPdf(dialog, content, file);
+                return;
+            }
+            android.widget.VideoView player = new android.widget.VideoView(this);
+            android.widget.MediaController controls = new android.widget.MediaController(this);
+            controls.setAnchorView(player);
+            player.setMediaController(controls);
+            player.setOnErrorListener((media, what, extra) -> {
+                Toast.makeText(this, "Orb couldn’t play this attachment.", Toast.LENGTH_LONG).show();
+                dialog.dismiss();
+                return true;
+            });
+            content.addView(player, new android.widget.LinearLayout.LayoutParams(-1, 0, 1f));
+            dialog.setOnDismissListener(d -> {
+                controls.hide();
+                player.stopPlayback();
+                file.delete();
+            });
+            player.setVideoPath(path);
+            dialog.show();
+            player.start();
+        });
+    }
+
+    private void showOrbPdf(Dialog dialog, android.widget.LinearLayout content, java.io.File file) {
+        final android.graphics.pdf.PdfRenderer renderer;
+        try {
+            android.os.ParcelFileDescriptor descriptor = android.os.ParcelFileDescriptor.open(
+                file, android.os.ParcelFileDescriptor.MODE_READ_ONLY);
+            try {
+                renderer = new android.graphics.pdf.PdfRenderer(descriptor);
+            } catch (Exception error) {
+                descriptor.close();
+                throw error;
+            }
+        } catch (Exception error) {
+            file.delete();
+            Toast.makeText(this, "Orb couldn’t open this PDF.", Toast.LENGTH_LONG).show();
+            return;
+        }
+        android.widget.LinearLayout controls = new android.widget.LinearLayout(this);
+        android.widget.Button previous = new android.widget.Button(this);
+        android.widget.Button next = new android.widget.Button(this);
+        android.widget.TextView status = new android.widget.TextView(this);
+        previous.setText("Previous");
+        next.setText("Next");
+        controls.addView(previous);
+        controls.addView(next);
+        controls.addView(status);
+        content.addView(controls);
+        android.widget.ImageView image = new android.widget.ImageView(this);
+        image.setAdjustViewBounds(true);
+        image.setScaleType(android.widget.ImageView.ScaleType.FIT_CENTER);
+        android.widget.ScrollView scroll = new android.widget.ScrollView(this);
+        scroll.addView(image, new android.widget.ScrollView.LayoutParams(-1, -2));
+        content.addView(scroll, new android.widget.LinearLayout.LayoutParams(-1, 0, 1f));
+
+        int[] page = {0};
+        int count = renderer.getPageCount();
+        java.util.concurrent.ExecutorService worker = java.util.concurrent.Executors.newSingleThreadExecutor();
+        Runnable load = () -> {
+            previous.setEnabled(false);
+            next.setEnabled(false);
+            int index = page[0];
+            status.setText("Loading page " + (index + 1) + "…");
+            worker.execute(() -> {
+                Bitmap bitmap;
+                try (android.graphics.pdf.PdfRenderer.Page current = renderer.openPage(index)) {
+                    float scale = 1600f / Math.max(current.getWidth(), current.getHeight());
+                    bitmap = Bitmap.createBitmap(Math.max(1, Math.round(current.getWidth() * scale)),
+                        Math.max(1, Math.round(current.getHeight() * scale)), Bitmap.Config.ARGB_8888);
+                    bitmap.eraseColor(Color.WHITE);
+                    current.render(bitmap, null, null, android.graphics.pdf.PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY);
+                } catch (Exception error) {
+                    runOnUiThread(() -> status.setText("Page unavailable"));
+                    return;
+                }
+                runOnUiThread(() -> {
+                    if (!dialog.isShowing()) {
+                        bitmap.recycle();
+                        return;
+                    }
+                    image.setImageBitmap(bitmap);
+                    scroll.scrollTo(0, 0);
+                    status.setText((index + 1) + " / " + count);
+                    previous.setEnabled(index > 0);
+                    next.setEnabled(index + 1 < count);
+                });
+            });
+        };
+        previous.setOnClickListener(view -> { page[0]--; load.run(); });
+        next.setOnClickListener(view -> { page[0]++; load.run(); });
+        dialog.setOnDismissListener(d -> {
+            image.setImageDrawable(null);
+            worker.execute(() -> {
+                renderer.close();
+                file.delete();
+            });
+            worker.shutdown();
+        });
+        dialog.show();
+        load.run();
+    }
+
     public boolean backgroundConnectionEnabled() {
         return getSharedPreferences(BACKGROUND_PREFS, MODE_PRIVATE)
                 .getBoolean(BACKGROUND_ENABLED, false);
@@ -972,6 +1118,33 @@ public final class OrbActivity extends NativeActivity {
     @Override
     protected void onActivityResult(int request, int result, Intent data) {
         super.onActivityResult(request, result, data);
+        if (request == EXPORT_ORB_ATTACHMENT) {
+            java.io.File file = exportAttachment;
+            exportAttachment = null;
+            if (file == null) return;
+            Uri destination = result == RESULT_OK && data != null ? data.getData() : null;
+            if (destination == null) {
+                file.delete();
+                return;
+            }
+            new Thread(() -> {
+                String message;
+                try (java.io.InputStream input = new java.io.FileInputStream(file);
+                     java.io.OutputStream output = getContentResolver().openOutputStream(destination, "w")) {
+                    if (output == null) throw new java.io.IOException("No output stream");
+                    byte[] buffer = new byte[65536];
+                    for (int count; (count = input.read(buffer)) != -1;) output.write(buffer, 0, count);
+                    message = "Attachment saved.";
+                } catch (Exception error) {
+                    message = "Couldn’t save the attachment.";
+                } finally {
+                    file.delete();
+                }
+                String status = message;
+                runOnUiThread(() -> Toast.makeText(this, status, Toast.LENGTH_LONG).show());
+            }, "orb-attachment-export").start();
+            return;
+        }
         if (request == PICK_ATTACHMENTS) {
             String key = attachmentProject;
             attachmentProject = null;

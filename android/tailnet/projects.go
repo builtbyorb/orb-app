@@ -79,6 +79,8 @@ func OrbProjectStart(peer, request *C.char) C.ulonglong {
 	var cancel context.CancelFunc
 	if req.Mode == "chat" {
 		ctx, cancel = context.WithCancel(job.ctx)
+	} else if req.Mode == "chat_attachment" {
+		ctx, cancel = context.WithTimeout(job.ctx, 10*time.Minute)
 	} else {
 		ctx, cancel = context.WithTimeout(job.ctx, 42*time.Second)
 	}

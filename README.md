@@ -16,6 +16,12 @@ With Rust, Go 1.27.4 or newer, a C toolchain, and Python 3 installed, run `bash 
 
 Orb stores window navigation in `${XDG_CONFIG_HOME:-~/.config}/orb` and local data in `${XDG_DATA_HOME:-~/.local/share}/orb`. Run the same install script to update a Linux build.
 
+## Chat attachments
+
+Files linked by Codex appear beneath the reply. Open images in the gallery, use **Preview** for video, audio, PDFs, and common text files, or choose **Save file**. Animated GIFs play in the gallery. Android uses the system save dialog. Linux saves to the configured Downloads folder.
+
+On Arch Linux, media preview uses `python-gobject`, `gtk3`, and `webkit2gtk-4.1` with GStreamer codec plugins for the file format. PDF preview uses `poppler` and the GTK viewer.
+
 ## Using Orb on more than one device
 
 Connect both devices to the same server using the same SSH account and open the same project. The server keeps the chat history and running desktops. Orb also syncs that project’s selected chat desktop, model, and reasoning effort. Changes made offline sync when Orb reconnects.

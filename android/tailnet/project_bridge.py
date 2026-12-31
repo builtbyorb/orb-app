@@ -56,21 +56,26 @@ def connect_runner(runner):
                 time.sleep(0.1)
 
 
+def open_chat_file(base, parts, stack):
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+    directory = os.open(base, flags)
+    stack.callback(os.close, directory)
+    for part in parts[:-1]:
+        directory = os.open(part, flags, dir_fd=directory)
+        stack.callback(os.close, directory)
+    image = stack.enter_context(os.fdopen(os.open(
+        parts[-1], os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory
+    ), "rb"))
+    details = os.fstat(image.fileno())
+    if not stat.S_ISREG(details.st_mode):
+        raise ValueError("This image is unavailable on the server.")
+    return image, details
+
+
 def read_chat_image(base, parts):
     limit = 32 * 1024 * 1024
     with ExitStack() as stack:
-        flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
-        directory = os.open(base, flags)
-        stack.callback(os.close, directory)
-        for part in parts[:-1]:
-            directory = os.open(part, flags, dir_fd=directory)
-            stack.callback(os.close, directory)
-        image = stack.enter_context(os.fdopen(os.open(
-            parts[-1], os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory
-        ), "rb"))
-        details = os.fstat(image.fileno())
-        if not stat.S_ISREG(details.st_mode):
-            raise ValueError("This image is unavailable on the server.")
+        image, details = open_chat_file(base, parts, stack)
         if details.st_size > limit:
             raise ValueError("This image is too large to preview.")
         data = image.read(limit + 1)
@@ -85,7 +90,7 @@ def chat_media(pid, media_id):
     return read_chat_image(RUNNER / "media", [pid, media_id])
 
 
-def chat_artifact(url):
+def artifact_parts(url):
     prefix = "/mnt/data/"
     path = unquote(url.split("#", 1)[0].split("?", 1)[0], errors="strict")
     if not path.startswith(prefix):
@@ -93,9 +98,34 @@ def chat_artifact(url):
     parts = path[len(prefix):].split("/")
     if any(part in ("", ".", "..") or "\0" in part for part in parts):
         raise ValueError("Invalid image reference.")
+    return parts
+
+
+def chat_artifact(url):
+    parts = artifact_parts(url)
     if pathlib.Path(parts[-1]).suffix.lower() not in (".png", ".jpg", ".jpeg", ".webp", ".gif"):
         raise ValueError("This image format is unsupported.")
     return read_chat_image(ARTIFACTS, parts)
+
+
+def chat_attachment(url, preview=False):
+    parts = artifact_parts(url)
+    with ExitStack() as stack:
+        file, before = open_chat_file(ARTIFACTS, parts, stack)
+        remaining = min(before.st_size, 32 * 1024) if preview else before.st_size
+        emit(dict(name=parts[-1], size=before.st_size))
+        while remaining:
+            data = file.read(min(512 * 1024, remaining))
+            if not data:
+                raise ValueError("The attachment changed. Restart the transfer.")
+            remaining -= len(data)
+            emit(dict(data=base64.b64encode(data).decode("ascii")))
+        after = os.fstat(file.fileno())
+        if (after.st_size, after.st_mtime_ns, after.st_ctime_ns) != (
+            before.st_size, before.st_mtime_ns, before.st_ctime_ns
+        ):
+            raise ValueError("The attachment changed. Restart the transfer.")
+        emit(dict(complete=True))
 
 
 def install(files):
@@ -657,6 +687,12 @@ def main():
         return
     if mode == "completed_turns":
         emit(completed_turns(req["turns"]))
+        return
+    if mode == "chat_attachment":
+        try:
+            chat_attachment(req["url"], req.get("preview") is True)
+        except OSError:
+            emit(dict(error="This attachment is unavailable on the server."))
         return
     if mode in ("chat_media", "chat_artifact"):
         try:

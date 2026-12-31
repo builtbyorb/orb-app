@@ -1,3 +1,4 @@
+mod attachments;
 mod commands;
 mod image_gallery;
 #[cfg(target_os = "linux")]
@@ -331,6 +332,7 @@ struct Message {
 struct ChatMarkdown {
     text: String,
     images: Vec<String>,
+    attachments: Vec<String>,
 }
 
 #[derive(Deserialize)]
@@ -354,9 +356,11 @@ impl Media {
     }
 }
 
+type ImageFrames = Vec<(egui::ColorImage, Duration)>;
+
 struct ImageTransfer {
     id: String,
-    result: std::sync::mpsc::Receiver<Result<egui::ColorImage, String>>,
+    result: std::sync::mpsc::Receiver<Result<ImageFrames, String>>,
 }
 
 #[derive(Deserialize)]
@@ -497,7 +501,7 @@ struct Chat {
     inventory_requested: bool,
     jump_to_latest: bool,
     image: Option<image_gallery::Gallery>,
-    archived_images: HashMap<String, Result<egui::TextureHandle, String>>,
+    archived_images: HashMap<String, Result<image_gallery::Preview, String>>,
     image_transfer: Option<ImageTransfer>,
     thumbnails: HashMap<String, Option<egui::TextureHandle>>,
     suggestion: PromptSuggestion,
@@ -729,13 +733,7 @@ impl Chat {
             }
         };
         let transfer = self.image_transfer.take().unwrap();
-        let result = result.map(|image| {
-            ctx.load_texture(
-                format!("chat image {}", transfer.id),
-                image,
-                egui::TextureOptions::LINEAR,
-            )
-        });
+        let result = result.map(|frames| image_gallery::Preview::new(ctx, &transfer.id, frames));
         if self.archived_images.len() >= 16 && !self.archived_images.contains_key(&transfer.id) {
             self.archived_images.clear();
         }
@@ -1143,6 +1141,7 @@ impl Projects {
 
     #[cfg(target_os = "android")]
     pub fn finish_composer_frame(&mut self, ctx: &egui::Context, activity: &OrbPlatform) {
+        attachments::open_android(ctx, activity);
         let result = if let Some((rect, covered)) = self.composer_rect
             && let Some(chat) = &mut self.chat
         {
@@ -3117,6 +3116,7 @@ fn chat_view(
             }
         }
     }
+    attachments::show_error(ui);
     let mut preview = None;
     if !chat.joined
         && busy
@@ -3802,6 +3802,14 @@ fn render_visible_messages(
         ui.push_id(egui::Id::unique(&row.id), |ui| {
             message_row(ui, row, &mut chat.markdown);
             if let Some(formatted) = &row.formatted {
+                for path in &formatted.attachments {
+                    attachments::card(
+                        ui,
+                        &chat.selected.host,
+                        path,
+                        chat.attachment_dir.as_deref(),
+                    );
+                }
                 for path in &formatted.images {
                     let name = path.rsplit('/').next().unwrap_or("Chat image");
                     render_chat_image(
@@ -3844,7 +3852,7 @@ fn render_visible_messages(
 fn render_chat_image(
     ui: &mut Ui,
     (id, name): (&str, &str),
-    images: &HashMap<String, Result<egui::TextureHandle, String>>,
+    images: &HashMap<String, Result<image_gallery::Preview, String>>,
     transfer: Option<&ImageTransfer>,
     connected: bool,
     viewer: &mut Option<image_gallery::Gallery>,
@@ -3874,7 +3882,8 @@ fn render_chat_image(
         return;
     };
     match available {
-        Ok(texture) => {
+        Ok(image) => {
+            let texture = &image.thumbnail;
             let (rect, response) = ui.allocate_exact_size(size, egui::Sense::click());
             if ui.is_rect_visible(rect) {
                 let original = texture.resolution_vec2();
@@ -3891,10 +3900,7 @@ fn render_chat_image(
                 .on_hover_cursor(egui::CursorIcon::ZoomIn)
                 .clicked()
             {
-                *viewer = Some(image_gallery::Gallery::new(
-                    name.to_owned(),
-                    texture.clone(),
-                ));
+                *viewer = Some(image_gallery::Gallery::new(name.to_owned(), image.clone()));
             }
         }
         Err(error) => {
@@ -4443,17 +4449,29 @@ fn responsive_markdown(ui: &mut Ui, markdown: &mut egui_commonmark::CommonMarkCa
 }
 
 // Match Pip's chat line breaks and linkify bare web URLs outside Markdown links and code.
+fn artifact_image(path: &str) -> bool {
+    let filename = path.split(['?', '#']).next().unwrap_or(path);
+    filename.rsplit_once('.').is_some_and(|(_, suffix)| {
+        matches!(
+            suffix.to_ascii_lowercase().as_str(),
+            "png" | "jpg" | "jpeg" | "webp" | "gif"
+        )
+    })
+}
+
 fn prepare_markdown(source: &str) -> ChatMarkdown {
     use pulldown_cmark::{
         Event, LinkType, Options, Parser, Tag, TagEnd, utils::TextMergeWithOffset,
     };
-    if !source.contains(['\n', '!']) && !source.contains("http") {
+    if !source.contains(['\n', '!']) && !source.contains("http") && !source.contains("/mnt/data/") {
         return ChatMarkdown {
             text: source.to_owned(),
             images: Vec::new(),
+            attachments: Vec::new(),
         };
     }
     let mut images = Vec::new();
+    let mut attachments = Vec::new();
     let mut out = String::new();
     let mut at = 0;
     let mut literal = 0;
@@ -4473,7 +4491,12 @@ fn prepare_markdown(source: &str) -> ChatMarkdown {
                 if path.starts_with("/mnt/data/") {
                     out.push_str(&source[at..span.start]);
                     at = span.end;
-                    images.push(path.to_owned());
+                    if artifact_image(path) && !images.iter().any(|image| image == path) {
+                        images.push(path.to_owned());
+                    }
+                    if !attachments.iter().any(|file| file == path) {
+                        attachments.push(path.to_owned());
+                    }
                 } else if link_type == LinkType::Inline
                     && (dest_url.starts_with("https://") || dest_url.starts_with("http://"))
                 {
@@ -4485,6 +4508,22 @@ fn prepare_markdown(source: &str) -> ChatMarkdown {
                             .unwrap_or(&source[span.clone()]),
                     );
                     at = span.end;
+                }
+                literal += 1;
+            }
+            Event::Start(Tag::Link { dest_url, .. }) if span.start >= at => {
+                let path = dest_url
+                    .strip_prefix("sandbox:")
+                    .or_else(|| dest_url.strip_prefix("file://"))
+                    .unwrap_or(&dest_url);
+                if path.starts_with("/mnt/data/")
+                    && artifact_image(path)
+                    && !images.iter().any(|image| image == path)
+                {
+                    images.push(path.to_owned());
+                }
+                if path.starts_with("/mnt/data/") && !attachments.iter().any(|file| file == path) {
+                    attachments.push(path.to_owned());
                 }
                 literal += 1;
             }
@@ -4540,7 +4579,11 @@ fn prepare_markdown(source: &str) -> ChatMarkdown {
         }
     }
     out.push_str(&source[at..]);
-    ChatMarkdown { text: out, images }
+    ChatMarkdown {
+        text: out,
+        images,
+        attachments,
+    }
 }
 
 fn render_markdown(
@@ -4626,7 +4669,7 @@ fn copy_row(ui: &mut Ui, row: &Message) {
     }
 }
 
-fn load_chat_image(host: &str, request: Value) -> Result<egui::ColorImage, String> {
+fn load_chat_image(host: &str, request: Value) -> Result<ImageFrames, String> {
     let unavailable = || "Couldn’t load the image from the server.".to_owned();
     let mut stream = Stream::open(host, request).ok_or_else(unavailable)?;
     let deadline = Instant::now() + Duration::from_secs(43);
@@ -4643,13 +4686,58 @@ fn load_chat_image(host: &str, request: Value) -> Result<egui::ColorImage, Strin
                 } else {
                     1536
                 };
-                return decode_image_limited(encoded, 8192, 128 * 1024 * 1024, preview_size);
+                return decode_chat_frames(encoded, preview_size);
             }
             Ok(None) => std::thread::sleep(Duration::from_millis(30)),
             Err(()) => return Err(unavailable()),
         }
     }
     Err("Image preview timed out.".into())
+}
+
+fn decode_chat_frames(encoded: &str, size: u32) -> Result<ImageFrames, String> {
+    use image::{AnimationDecoder, ImageDecoder};
+    let invalid = |_| "Couldn’t decode the GIF.".to_owned();
+    let data = base64::engine::general_purpose::STANDARD
+        .decode(encoded)
+        .map_err(|_| "Invalid image preview.".to_owned())?;
+    if !matches!(image::guess_format(&data), Ok(image::ImageFormat::Gif)) {
+        return decode_image_limited(encoded, 8192, 128 * 1024 * 1024, size)
+            .map(|image| vec![(image, Duration::ZERO)]);
+    }
+    let mut decoder =
+        image::codecs::gif::GifDecoder::new(std::io::Cursor::new(data)).map_err(invalid)?;
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(4096);
+    limits.max_image_height = Some(4096);
+    limits.max_alloc = Some(96 * 1024 * 1024);
+    decoder.set_limits(limits).map_err(invalid)?;
+    let mut frames = Vec::new();
+    let mut bytes = 0;
+    for frame in decoder.into_frames().take(601) {
+        let frame = frame.map_err(invalid)?;
+        let (numerator, denominator) = frame.delay().numer_denom_ms();
+        let delay = Duration::from_secs_f64(f64::from(numerator) / f64::from(denominator) / 1000.0)
+            .max(Duration::from_millis(20));
+        let rgba = image::DynamicImage::ImageRgba8(frame.into_buffer())
+            .thumbnail(size.min(768), size.min(768))
+            .into_rgba8();
+        bytes += rgba.as_raw().len();
+        if bytes > 64 * 1024 * 1024 || frames.len() == 600 {
+            return Err("This GIF is too large to animate.".into());
+        }
+        frames.push((
+            egui::ColorImage::from_rgba_unmultiplied(
+                [rgba.width() as usize, rgba.height() as usize],
+                rgba.as_raw(),
+            ),
+            delay,
+        ));
+    }
+    if frames.is_empty() {
+        return Err("This GIF contains no frames.".into());
+    }
+    Ok(frames)
 }
 
 fn decode_image_limited(
