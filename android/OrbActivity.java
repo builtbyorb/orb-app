@@ -8,6 +8,11 @@ import android.app.NotificationManager;
 import android.app.Service;
 import android.app.NativeActivity;
 import android.app.PendingIntent;
+import android.app.job.JobInfo;
+import android.app.job.JobParameters;
+import android.app.job.JobScheduler;
+import android.app.job.JobService;
+import android.content.ComponentName;
 import android.content.BroadcastReceiver;
 import android.content.ClipData;
 import android.content.ClipboardManager;
@@ -29,6 +34,8 @@ import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
 import android.os.IBinder;
+import android.os.Handler;
+import android.os.Looper;
 import android.provider.OpenableColumns;
 import android.provider.Settings;
 import android.text.Editable;
@@ -68,6 +75,7 @@ import java.util.UUID;
 import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicReference;
@@ -104,6 +112,7 @@ public final class OrbActivity extends NativeActivity {
     private static final String BACKGROUND_PREFS = "orb-background";
     private static final String BACKGROUND_ENABLED = "enabled";
     private static final int NOTIFICATIONS_PERMISSION = 3;
+    private static final int RELEASE_NOTIFICATIONS_PERMISSION = 4;
     private static final String NOTIFICATION_REQUESTED = "notification-requested";
     private static final String COMPLETION_OPT_IN = "completion-opt-in";
     private static volatile boolean activityVisible;
@@ -319,7 +328,10 @@ public final class OrbActivity extends NativeActivity {
     @Override
     public void onRequestPermissionsResult(int code, String[] permissions, int[] results) {
         super.onRequestPermissionsResult(code, permissions, results);
-        if (code == NOTIFICATIONS_PERMISSION) {
+        if (code == RELEASE_NOTIFICATIONS_PERMISSION) {
+            ReleaseAlerts.schedule(this);
+            composerChanged();
+        } else if (code == NOTIFICATIONS_PERMISSION) {
             if (results.length > 0 && results[0] == PackageManager.PERMISSION_GRANTED) {
                 getSharedPreferences(BACKGROUND_PREFS, MODE_PRIVATE).edit()
                         .putBoolean(COMPLETION_OPT_IN, true).apply();
@@ -431,6 +443,183 @@ public final class OrbActivity extends NativeActivity {
             enableTurnWatch(false);
             if (worker != null) worker.shutdownNow();
             stopForeground(STOP_FOREGROUND_REMOVE);
+            super.onDestroy();
+        }
+    }
+
+    public boolean releaseAlertsAllowed() {
+        return ReleaseAlerts.allowed(this);
+    }
+
+    public void manageReleaseAlerts() {
+        runOnUiThread(() -> {
+            android.content.SharedPreferences prefs = ReleaseAlerts.preferences(this);
+            boolean optedIn = prefs.getBoolean(ReleaseAlerts.ENABLED, false);
+            prefs.edit().putBoolean(ReleaseAlerts.ENABLED, true).apply();
+            NotificationManager manager = getSystemService(NotificationManager.class);
+            manager.createNotificationChannel(new NotificationChannel(ReleaseAlerts.CHANNEL,
+                    "Orb releases", NotificationManager.IMPORTANCE_DEFAULT));
+            if (Build.VERSION.SDK_INT >= 33
+                    && checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
+                    && (!prefs.getBoolean(NOTIFICATION_REQUESTED, false)
+                        || shouldShowRequestPermissionRationale(Manifest.permission.POST_NOTIFICATIONS))) {
+                prefs.edit().putBoolean(NOTIFICATION_REQUESTED, true).apply();
+                requestPermissions(new String[]{Manifest.permission.POST_NOTIFICATIONS},
+                        RELEASE_NOTIFICATIONS_PERMISSION);
+                return;
+            }
+            ReleaseAlerts.schedule(this);
+            if (optedIn || !ReleaseAlerts.allowed(this)) {
+                Intent settings = manager.areNotificationsEnabled()
+                        ? new Intent(Settings.ACTION_CHANNEL_NOTIFICATION_SETTINGS)
+                            .putExtra(Settings.EXTRA_CHANNEL_ID, ReleaseAlerts.CHANNEL)
+                        : new Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS);
+                startActivity(settings.putExtra(Settings.EXTRA_APP_PACKAGE, getPackageName()));
+            }
+            composerChanged();
+        });
+    }
+
+    public static final class ReleaseAlerts extends JobService {
+        private static final String CHANNEL = "orb_releases";
+        private static final String ENABLED = "enabled";
+        private static final String NOTIFIED_VERSION = "notified-version";
+        private static final int JOB = 20;
+        private static final int NOTIFICATION = 12;
+        private static final int MAX_RELEASE_BYTES = 512 * 1024;
+        private static final String RELEASE_API =
+                "https://api.github.com/repos/builtbyorb/orb-app/releases/latest";
+        private final Handler main = new Handler(Looper.getMainLooper());
+        private final ExecutorService worker = Executors.newSingleThreadExecutor();
+        private JobParameters running;
+        private Future<?> task;
+
+        private static native String releaseToNotify(String response);
+
+        static android.content.SharedPreferences preferences(Context context) {
+            return context.getSharedPreferences("orb-release-alerts", MODE_PRIVATE);
+        }
+
+        static boolean allowed(Context context) {
+            if (!preferences(context).getBoolean(ENABLED, false)) return false;
+            NotificationManager manager = context.getSystemService(NotificationManager.class);
+            NotificationChannel channel = manager.getNotificationChannel(CHANNEL);
+            return manager.areNotificationsEnabled() && channel != null
+                    && channel.getImportance() != NotificationManager.IMPORTANCE_NONE;
+        }
+
+        static void schedule(Context context) {
+            JobScheduler scheduler = context.getSystemService(JobScheduler.class);
+            if (!allowed(context)) {
+                scheduler.cancel(JOB);
+                return;
+            }
+            if (scheduler.getPendingJob(JOB) == null) {
+                JobInfo info = new JobInfo.Builder(JOB, new ComponentName(context, ReleaseAlerts.class))
+                        .setRequiredNetworkType(JobInfo.NETWORK_TYPE_ANY)
+                        .setPeriodic(TimeUnit.MINUTES.toMillis(30))
+                        .setPersisted(true)
+                        .build();
+                if (scheduler.schedule(info) == JobScheduler.RESULT_FAILURE) {
+                    android.util.Log.w("Orb", "Could not schedule release alerts");
+                }
+            }
+        }
+
+        @Override
+        public boolean onStartJob(JobParameters params) {
+            if (!allowed(this)) return false;
+            running = params;
+            task = worker.submit(() -> {
+                String version = null;
+                try {
+                    System.loadLibrary("orb_app");
+                    version = releaseToNotify(fetchRelease(params.getNetwork()));
+                } catch (IOException | RuntimeException | LinkageError error) {
+                    android.util.Log.w("Orb", "Release check failed", error);
+                }
+                String result = version;
+                main.post(() -> complete(params, result));
+            });
+            return true;
+        }
+
+        private static String fetchRelease(Network network) throws IOException {
+            if (network == null) throw new IOException("No network available for release check");
+            HttpsURLConnection connection = (HttpsURLConnection) network.openConnection(new URL(RELEASE_API));
+            try {
+                connection.setInstanceFollowRedirects(false);
+                connection.setConnectTimeout(10_000);
+                connection.setReadTimeout(10_000);
+                connection.setRequestProperty("Accept", "application/vnd.github+json");
+                connection.setRequestProperty("User-Agent", "Orb release alerts");
+                if (connection.getResponseCode() != 200) throw new IOException("GitHub release request failed");
+                try (InputStream input = connection.getInputStream();
+                     ByteArrayOutputStream bytes = new ByteArrayOutputStream()) {
+                    byte[] buffer = new byte[8192];
+                    int size;
+                    while ((size = input.read(buffer)) != -1) {
+                        if (Thread.currentThread().isInterrupted() || bytes.size() + size > MAX_RELEASE_BYTES) {
+                            throw new IOException("Release check interrupted or response too large");
+                        }
+                        bytes.write(buffer, 0, size);
+                    }
+                    return bytes.toString("UTF-8");
+                }
+            } finally {
+                connection.disconnect();
+            }
+        }
+
+        private void complete(JobParameters params, String version) {
+            if (running != params) return;
+            running = null;
+            task = null;
+            try {
+                if (allowed(this) && version != null) notifyRelease(version);
+            } catch (SecurityException error) {
+                // Notification permission can change while a check is running.
+                android.util.Log.w("Orb", "Release notification permission changed", error);
+            } finally {
+                jobFinished(params, false);
+            }
+        }
+
+        private void notifyRelease(String version) {
+            NotificationManager manager = getSystemService(NotificationManager.class);
+            if (version.isEmpty()) {
+                manager.cancel(NOTIFICATION);
+                return;
+            }
+            android.content.SharedPreferences prefs = preferences(this);
+            if (version.equals(prefs.getString(NOTIFIED_VERSION, ""))) return;
+            PendingIntent open = PendingIntent.getActivity(this, NOTIFICATION,
+                    new Intent(this, OrbActivity.class),
+                    PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
+            manager.notify(NOTIFICATION, new Notification.Builder(this, CHANNEL)
+                    .setSmallIcon(R.drawable.ic_orb_notification)
+                    .setContentTitle("Orb " + version + " is available")
+                    .setContentText("Open Orb and tap Update in the sidebar.")
+                    .setContentIntent(open)
+                    .setAutoCancel(true)
+                    .build());
+            prefs.edit().putString(NOTIFIED_VERSION, version).apply();
+        }
+
+        @Override
+        public boolean onStopJob(JobParameters params) {
+            if (running == params) {
+                running = null;
+                task.cancel(true);
+                task = null;
+            }
+            return allowed(this);
+        }
+
+        @Override
+        public void onDestroy() {
+            running = null;
+            worker.shutdownNow();
             super.onDestroy();
         }
     }
@@ -1173,6 +1362,7 @@ public final class OrbActivity extends NativeActivity {
     protected void onResume() {
         super.onResume();
         resumed = true;
+        ReleaseAlerts.schedule(this);
         composerChanged();
         showConfirmation();
     }

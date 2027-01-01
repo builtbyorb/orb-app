@@ -145,6 +145,7 @@ enum Update {
     Checking(mpsc::Receiver<Update>),
     Current,
     Available {
+        version: Version,
         url: String,
         sha256: String,
         size: i64,
@@ -171,9 +172,12 @@ fn check_update() -> Update {
         }
         Err(_) => return Update::Failed("Couldn’t check GitHub. Try again.".into()),
     };
-    let Ok(release) =
-        serde_json::from_reader::<_, Release>(response.into_reader().take(512 * 1024))
-    else {
+    parse_latest_release(response.into_reader().take(512 * 1024))
+}
+
+#[cfg(target_os = "android")]
+fn parse_latest_release(reader: impl Read) -> Update {
+    let Ok(release) = serde_json::from_reader::<_, Release>(reader) else {
         return Update::Failed("GitHub returned an invalid release.".into());
     };
     let Some(version) = release
@@ -203,10 +207,29 @@ fn check_update() -> Update {
         return Update::Failed("The release has no valid APK checksum.".into());
     };
     Update::Available {
+        version,
         url,
         sha256: sha256.into(),
         size: asset.size,
     }
+}
+
+#[cfg(target_os = "android")]
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_io_github_builtbyorb_orb_OrbActivity_00024ReleaseAlerts_releaseToNotify<'local>(
+    mut env: jni::EnvUnowned<'local>,
+    _: jni::objects::JClass<'local>,
+    response: JString<'local>,
+) -> JString<'local> {
+    env.with_env(|env| -> jni::errors::Result<_> {
+        let response = response.try_to_string(env)?;
+        match parse_latest_release(response.as_bytes()) {
+            Update::Available { version, .. } => env.new_string(format!("v{version}")),
+            Update::Current => env.new_string(""),
+            _ => Ok(JString::null()),
+        }
+    })
+    .resolve::<jni::errors::ThrowRuntimeExAndDefault>()
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -748,6 +771,9 @@ impl Orb {
                     &[],
                 )?
                 .z()?;
+            let release_alerts_allowed = env
+                .call_method(&activity, jni_str!("releaseAlertsAllowed"), jni_sig!("()Z"), &[])?
+                .z()?;
             Frame::NONE
                 .stroke(Stroke::new(1.0, Color32::from_gray(55)))
                 .fill(Color32::from_rgb(22, 22, 27))
@@ -826,6 +852,29 @@ impl Orb {
                             let _ = env.call_method(
                                 &activity,
                                 jni_str!("manageCompletionAlerts"),
+                                jni_sig!("()V"),
+                                &[],
+                            );
+                        }
+                    });
+                    ui.separator();
+                    ui.horizontal(|ui| {
+                        background_setting_icon(ui, true);
+                        background_setting_label(
+                            ui,
+                            label_width,
+                            "Release alerts",
+                            "Notify when a new Orb version is available.",
+                        );
+                        let label = if release_alerts_allowed { "Manage" } else { "Allow" };
+                        let button = Button::new(egui::RichText::new(label).color(SIDEBAR_ACCENT))
+                            .corner_radius(0)
+                            .fill(Color32::from_rgb(26, 25, 28))
+                            .stroke(Stroke::new(1.0, Color32::from_rgb(120, 86, 64)));
+                        if ui.add_sized([control_width, 44.0], button).clicked() {
+                            let _ = env.call_method(
+                                &activity,
+                                jni_str!("manageReleaseAlerts"),
                                 jni_sig!("()V"),
                                 &[],
                             );
@@ -1250,7 +1299,7 @@ impl eframe::App for Orb {
                 }
             }
 
-            if let Update::Available { url, sha256, size } = &self.update {
+            if let Update::Available { url, sha256, size, .. } = &self.update {
                 self.update = if self.start_update(url, sha256, *size).is_ok() {
                     Update::Installing("Preparing update…".into())
                 } else {

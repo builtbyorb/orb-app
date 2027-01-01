@@ -1,10 +1,11 @@
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
-    package="io.github.builtbyorb.orb" android:versionCode="59" android:versionName="0.1.58">
+    package="io.github.builtbyorb.orb" android:versionCode="60" android:versionName="0.1.59">
     <uses-sdk android:minSdkVersion="28" android:targetSdkVersion="35"/>
     <uses-permission android:name="android.permission.INTERNET"/>
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE"/>
     <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES"/>
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS"/>
+    <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED"/>
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE"/>
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE"/>
     <application android:label="Orb" android:icon="@mipmap/ic_launcher" android:allowBackup="false"
@@ -23,6 +24,8 @@
             <property android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
                 android:value="User-enabled private Tailscale and SSH connection with Codex task completion alerts"/>
         </service>
+        <service android:name=".OrbActivity$ReleaseAlerts" android:exported="false"
+            android:permission="android.permission.BIND_JOB_SERVICE"/>
         <receiver android:name=".OrbActivity$InstallResult" android:exported="false"/>
     </application>
 </manifest>
