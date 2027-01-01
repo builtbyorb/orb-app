@@ -1368,6 +1368,9 @@ impl eframe::App for Orb {
                         self.projects.show_catalog();
                         self.page = Page::Projects;
                     }
+                    if let Some((from, insertion)) = actions.reorder {
+                        self.projects.reorder_tab(from, insertion);
+                    }
                     Rect::from_min_max(pos2(content_left, bar.bottom()), safe.max)
                 };
                 let body = if drawer_visible && cfg!(target_os = "android") {

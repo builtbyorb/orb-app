@@ -18,6 +18,7 @@ pub(crate) struct Actions {
     pub(crate) browse: bool,
     pub(crate) focus: Option<usize>,
     pub(crate) close: Option<usize>,
+    pub(crate) reorder: Option<(usize, usize)>,
 }
 
 pub(crate) fn show<'a>(
@@ -61,11 +62,14 @@ pub(crate) fn show<'a>(
             ui.set_clip_rect(ui.clip_rect().intersect(tab_area));
             egui::ScrollArea::horizontal()
                 .id_salt("window-project-tabs")
+                .scroll_source(egui::scroll_area::ScrollSource::MOUSE_WHEEL)
                 .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
                 .auto_shrink([true, false])
                 .show(ui, |ui| {
                     ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing.x = 0.0;
+                        let mut slots = Vec::with_capacity(tabs.len());
+                        let mut drag = None;
                         for (index, (name, host, selected)) in tabs.enumerate() {
                             let active = selected && projects_visible;
                             let title = ui.painter().layout_no_wrap(
@@ -74,47 +78,124 @@ pub(crate) fn show<'a>(
                                 if active { SIDEBAR_TEXT } else { SIDEBAR_MUTED },
                             );
                             let width = (title.size().x + 53.0).clamp(106.0, 207.0);
-                            let (tab, _) =
+                            let (rect, _) =
                                 ui.allocate_exact_size(vec2(width, TAB_HEIGHT), Sense::hover());
-                            let close_rect = Rect::from_min_size(
-                                tab.right_top() - vec2(27.0, 0.0),
-                                vec2(27.0, tab.height()),
-                            );
-                            let label = Rect::from_min_max(tab.min, close_rect.left_bottom());
-                            let select = ui.interact(
-                                label,
-                                ui.scope_id().with(("project-tab", index)),
-                                Sense::click(),
-                            );
+                            let close_rect = tab_close_rect(rect);
+                            let label = Rect::from_min_max(rect.min, close_rect.left_bottom());
+                            let id = ui.scope_id().with(("project-tab", index));
+                            let select = ui.interact(label, id, Sense::click_and_drag());
                             select.widget_info(|| {
                                 egui::WidgetInfo::labeled(egui::Role::Button, true, name)
                             });
-                            tab_surface(ui, tab, active, select.hovered() || select.has_focus());
-                            let text_origin = label.left_center() + vec2(10.0, -7.0);
-                            ui.painter()
-                                .with_clip_rect(label.shrink2(vec2(4.0, 0.0)))
-                                .galley(text_origin, title, SIDEBAR_TEXT);
-                            if active
-                                && ui.data(|data| data.get_temp::<usize>(scroll_selection))
-                                    != Some(index)
+                            let grab = id.with("grab-offset");
+                            if select.drag_started_by(PointerButton::Primary)
+                                && let Some(origin) = ui.input(|input| input.pointer.press_origin())
                             {
-                                ui.scroll_to_rect(tab, Some(Align::Center));
-                                ui.data_mut(|data| data.insert_temp(scroll_selection, index));
+                                ui.data_mut(|data| data.insert_temp(grab, origin.x - rect.left()));
+                            }
+                            let released = select.drag_stopped_by(PointerButton::Primary);
+                            if (select.dragged_by(PointerButton::Primary) || released)
+                                && let Some(pointer) = ui.input(|input| input.pointer.latest_pos())
+                                && let Some(offset) = ui.data(|data| data.get_temp::<f32>(grab))
+                            {
+                                drag = Some((index, pointer, offset, released));
+                            }
+                            if released {
+                                ui.data_mut(|data| data.remove::<f32>(grab));
                             }
                             let shortcut = if index < 8 {
                                 format!(" · Alt+{}", index + 2)
                             } else {
                                 String::new()
                             };
-                            let select = select.on_hover_text(format!("{name} · {host}{shortcut}"));
+                            let select = select
+                                .on_hover_cursor(CursorIcon::Grab)
+                                .on_hover_text(format!("{name} · {host}{shortcut}"));
                             if select.clicked() {
                                 actions.focus = Some(index);
                             }
-                            if select.middle_clicked()
-                                || button(ui, close_rect, "×", &format!("Close {name}")).clicked()
-                            {
+                            let close = ui.interact(close_rect, id.with("close"), Sense::click());
+                            let close_label = format!("Close {name}");
+                            close.widget_info(|| {
+                                egui::WidgetInfo::labeled(egui::Role::Button, true, &close_label)
+                            });
+                            let close = close.on_hover_text(close_label);
+                            if select.middle_clicked() || close.clicked() {
                                 actions.close = Some(index);
                             }
+                            slots.push(TabSlot {
+                                rect,
+                                title,
+                                active,
+                                highlighted: select.hovered() || select.has_focus(),
+                                close_highlighted: close.hovered() || close.has_focus(),
+                            });
+                        }
+
+                        let clip = ui.clip_rect().intersect(tab_area);
+                        let mut preview = None;
+                        if let Some((from, pointer, offset, released)) = drag {
+                            let source = slots[from].rect;
+                            let center = pointer.x - offset + source.width() / 2.0;
+                            let insertion =
+                                slots.partition_point(|slot| slot.rect.center().x < center);
+                            if released {
+                                if pointer.y >= clip.top() - 12.0
+                                    && pointer.y <= clip.bottom() + 12.0
+                                    && insertion != from
+                                    && insertion != from + 1
+                                {
+                                    actions.reorder = Some((from, insertion));
+                                }
+                            } else {
+                                let left = (pointer.x - offset).clamp(
+                                    clip.left(),
+                                    (clip.right() - source.width()).max(clip.left()),
+                                );
+                                preview = Some((from, insertion, left - source.left()));
+                                ui.ctx().set_cursor_icon(CursorIcon::Grabbing);
+                                if pointer.x < clip.left() + 18.0
+                                    && slots[0].rect.left() < clip.left()
+                                {
+                                    ui.scroll_with_delta(vec2(12.0, 0.0));
+                                    ui.ctx().request_repaint();
+                                } else if pointer.x > clip.right() - 18.0
+                                    && slots
+                                        .last()
+                                        .is_some_and(|slot| slot.rect.right() > clip.right())
+                                {
+                                    ui.scroll_with_delta(vec2(-12.0, 0.0));
+                                    ui.ctx().request_repaint();
+                                }
+                            }
+                        }
+
+                        for (index, slot) in slots.iter().enumerate() {
+                            let mut shift = 0.0;
+                            if let Some((from, insertion, _)) = preview {
+                                if index == from {
+                                    continue;
+                                }
+                                let width = slots[from].rect.width();
+                                if (insertion..from).contains(&index) {
+                                    shift = width;
+                                } else if (from + 1..insertion).contains(&index) {
+                                    shift = -width;
+                                }
+                            } else if actions.reorder.is_none()
+                                && slot.active
+                                && ui.data(|data| data.get_temp::<usize>(scroll_selection))
+                                    != Some(index)
+                            {
+                                if !clip.contains_rect(slot.rect) {
+                                    ui.scroll_to_rect(slot.rect, Some(Align::Center));
+                                }
+                                ui.data_mut(|data| data.insert_temp(scroll_selection, index));
+                            }
+                            slot.paint(ui, shift, false);
+                        }
+                        if let Some((from, _, shift)) = preview {
+                            slots[from].paint(ui, shift, true);
                         }
                     });
                 })
@@ -188,6 +269,38 @@ pub(crate) fn show<'a>(
         actions.focus = number.checked_sub(1);
     }
     actions
+}
+
+struct TabSlot {
+    rect: Rect,
+    title: std::sync::Arc<egui::Galley>,
+    active: bool,
+    highlighted: bool,
+    close_highlighted: bool,
+}
+
+impl TabSlot {
+    fn paint(&self, ui: &Ui, shift: f32, dragging: bool) {
+        let rect = self.rect.translate(vec2(shift, 0.0));
+        if dragging {
+            ui.painter().rect_filled(rect, 0.0, BACKGROUND);
+        }
+        tab_surface(ui, rect, self.active, dragging || self.highlighted);
+        let close = tab_close_rect(rect);
+        let label = Rect::from_min_max(rect.min, close.left_bottom());
+        ui.painter()
+            .with_clip_rect(label.shrink2(vec2(4.0, 0.0)))
+            .galley(
+                label.left_center() + vec2(10.0, -7.0),
+                self.title.clone(),
+                SIDEBAR_TEXT,
+            );
+        paint_button(ui, close, "×", self.close_highlighted && !dragging);
+    }
+}
+
+fn tab_close_rect(tab: Rect) -> Rect {
+    Rect::from_min_size(tab.right_top() - vec2(27.0, 0.0), vec2(27.0, tab.height()))
 }
 
 fn numbered_tab(events: &mut Vec<Event>, project_count: usize) -> Option<usize> {
@@ -370,7 +483,12 @@ fn button(ui: &mut Ui, rect: Rect, glyph: &str, label: &str) -> egui::Response {
         Sense::click(),
     );
     response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, label));
-    if response.hovered() || response.has_focus() {
+    paint_button(ui, rect, glyph, response.hovered() || response.has_focus());
+    response.on_hover_text(label)
+}
+
+fn paint_button(ui: &Ui, rect: Rect, glyph: &str, highlighted: bool) {
+    if highlighted {
         ui.painter()
             .rect_filled(rect, 0.0, Color32::from_rgb(46, 42, 49));
     }
@@ -381,7 +499,6 @@ fn button(ui: &mut Ui, rect: Rect, glyph: &str, label: &str) -> egui::Response {
         FontId::proportional(18.0),
         SIDEBAR_TEXT,
     );
-    response.on_hover_text(label)
 }
 
 pub(crate) fn resize_edges(ui: &Ui, window: Rect) {
@@ -424,5 +541,80 @@ pub(crate) fn resize_edges(ui: &Ui, window: Rect) {
     if pressed {
         ui.ctx()
             .send_viewport_cmd(ViewportCommand::BeginResize(direction));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn project_tab_follows_pointer_and_reorders_without_moving_home() {
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(egui::Pos2::ZERO, vec2(950.0, 260.0));
+        let bar = Rect::from_min_size(pos2(10.0, 10.0), vec2(930.0, HEIGHT));
+        let draw = |events| {
+            let mut actions = Actions::default();
+            let frame = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    actions = show(
+                        ui,
+                        bar,
+                        [
+                            ("ReWorld", "craftmatrix", true),
+                            ("Orb Studios", "craftmatrix", false),
+                            ("DTS", "doom", false),
+                        ]
+                        .into_iter(),
+                        true,
+                        false,
+                    );
+                },
+            );
+            (actions, frame.shapes)
+        };
+        let text_position = |shapes: &[egui::epaint::ClippedShape], name| {
+            shapes
+                .iter()
+                .find_map(|item| match &item.shape {
+                    egui::Shape::Text(text) if text.galley.text() == name => Some(text.pos),
+                    _ => None,
+                })
+                .expect("tab title is rendered")
+        };
+        let pointer = |pos, pressed| Event::PointerButton {
+            pos,
+            button: PointerButton::Primary,
+            pressed,
+            modifiers: Modifiers::NONE,
+        };
+        let (_, initial) = draw(vec![]);
+        let home = text_position(&initial, "Home");
+        let first = text_position(&initial, "ReWorld");
+        let last = text_position(&initial, "DTS");
+        let start = pos2(first.x + 10.0, bar.center().y);
+        let end = pos2(last.x + 45.0, bar.center().y + 7.0);
+        draw(vec![Event::PointerMoved(start), pointer(start, true)]);
+        let (actions, preview) = draw(vec![Event::PointerMoved(end)]);
+        assert_eq!(actions.reorder, None);
+        assert_eq!(text_position(&preview, "Home"), home);
+        assert!((text_position(&preview, "ReWorld").x - first.x - (end.x - start.x)).abs() < 1.0);
+        assert!(text_position(&preview, "DTS").x < last.x);
+        assert_eq!(draw(vec![pointer(end, false)]).0.reorder, Some((0, 3)));
+
+        let start = pos2(last.x + 10.0, bar.center().y);
+        let end = pos2(bar.left() + 45.0, bar.center().y);
+        draw(vec![Event::PointerMoved(start), pointer(start, true)]);
+        draw(vec![Event::PointerMoved(end)]);
+        assert_eq!(draw(vec![pointer(end, false)]).0.reorder, Some((2, 0)));
+
+        draw(vec![Event::PointerMoved(end), pointer(end, true)]);
+        draw(vec![Event::PointerMoved(start)]);
+        assert_eq!(draw(vec![pointer(start, false)]).0.reorder, None);
     }
 }

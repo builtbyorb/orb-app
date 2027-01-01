@@ -1303,6 +1303,28 @@ impl Projects {
     }
 
     #[cfg(target_os = "linux")]
+    pub(super) fn reorder_tab(&mut self, from: usize, insertion: usize) {
+        let tabs = &mut self.saved.open_projects;
+        if from >= tabs.len()
+            || insertion > tabs.len()
+            || insertion == from
+            || insertion == from + 1
+        {
+            return;
+        }
+        let tab = tabs.remove(from);
+        tabs.insert(
+            if insertion > from {
+                insertion - 1
+            } else {
+                insertion
+            },
+            tab,
+        );
+        self.save();
+    }
+
+    #[cfg(target_os = "linux")]
     pub(super) fn show_catalog(&mut self) {
         if self.saved.active.is_some() {
             self.select(None);
