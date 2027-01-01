@@ -358,9 +358,35 @@ impl Media {
 
 type ImageFrames = Vec<(egui::ColorImage, Duration)>;
 
+struct ImageRequest {
+    id: String,
+    approved_path: Option<String>,
+}
+
+impl ImageRequest {
+    fn automatic(id: &str) -> Self {
+        Self { id: id.to_owned(), approved_path: None }
+    }
+
+    fn payload(&self, pid: &str) -> Value {
+        if let Some(path) = &self.approved_path {
+            json!({"mode":"chat_external_image","path":path})
+        } else if absolute_image_path(&self.id) {
+            json!({"mode":"chat_artifact","url":self.id,"pid":pid})
+        } else {
+            json!({"mode":"chat_media","pid":pid,"id":self.id})
+        }
+    }
+}
+
+enum ImageLoadError {
+    Message(String),
+    ApprovalRequired(String),
+}
+
 struct ImageTransfer {
     id: String,
-    result: std::sync::mpsc::Receiver<Result<ImageFrames, String>>,
+    result: std::sync::mpsc::Receiver<Result<ImageFrames, ImageLoadError>>,
 }
 
 #[derive(Deserialize)]
@@ -503,7 +529,7 @@ struct Chat {
     inventory_requested: bool,
     jump_to_latest: bool,
     image: Option<image_gallery::Gallery>,
-    archived_images: HashMap<String, Result<image_gallery::Preview, String>>,
+    archived_images: HashMap<String, Result<image_gallery::Preview, ImageLoadError>>,
     image_transfer: Option<ImageTransfer>,
     thumbnails: HashMap<String, Option<egui::TextureHandle>>,
     suggestion: PromptSuggestion,
@@ -709,20 +735,16 @@ impl Chat {
         self.inventory_requested = false;
     }
 
-    fn request_image(&mut self, ctx: &egui::Context, id: String) {
+    fn request_image(&mut self, ctx: &egui::Context, request: ImageRequest) {
         let host = self.selected.host.clone();
-        let request = if absolute_image_path(&id) {
-            json!({"mode":"chat_artifact","url":id,"pid":self.selected.project.pid})
-        } else {
-            json!({"mode":"chat_media","pid":self.selected.project.pid,"id":id})
-        };
+        let payload = request.payload(&self.selected.project.pid);
         let ctx = ctx.clone();
         let (tx, result) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
-            let _ = tx.send(load_chat_image(&host, request));
+            let _ = tx.send(load_chat_image(&host, payload));
             ctx.request_repaint();
         });
-        self.image_transfer = Some(ImageTransfer { id, result });
+        self.image_transfer = Some(ImageTransfer { id: request.id, result });
     }
 
     fn poll_image(&mut self, ctx: &egui::Context) {
@@ -733,7 +755,7 @@ impl Chat {
             Ok(result) => result,
             Err(std::sync::mpsc::TryRecvError::Empty) => return,
             Err(std::sync::mpsc::TryRecvError::Disconnected) => {
-                Err("Image preview was interrupted.".into())
+                Err(ImageLoadError::Message("Image preview was interrupted.".into()))
             }
         };
         let transfer = self.image_transfer.take().unwrap();
@@ -3454,8 +3476,8 @@ fn chat_view(
             },
         );
     }
-    if let Some(id) = preview {
-        chat.request_image(ui.ctx(), id);
+    if let Some(request) = preview {
+        chat.request_image(ui.ctx(), request);
     }
     if let Some(gallery) = &mut chat.image
         && gallery.show(ui.ctx(), bounds)
@@ -4007,7 +4029,7 @@ fn render_visible_messages(
     chat: &mut Chat,
     viewport: Rect,
     origin: f32,
-    preview: &mut Option<String>,
+    preview: &mut Option<ImageRequest>,
 ) {
     let overscan = viewport.height().min(240.0);
     let top = origin + viewport.top() - overscan;
@@ -4093,11 +4115,11 @@ fn render_visible_messages(
 fn render_chat_image(
     ui: &mut Ui,
     (id, name): (&str, &str),
-    images: &HashMap<String, Result<image_gallery::Preview, String>>,
+    images: &HashMap<String, Result<image_gallery::Preview, ImageLoadError>>,
     transfer: Option<&ImageTransfer>,
     connected: bool,
     viewer: &mut Option<image_gallery::Gallery>,
-    request: &mut Option<String>,
+    request: &mut Option<ImageRequest>,
 ) {
     let size = vec2(ui.available_width().min(320.0), 166.0);
     let Some(available) = images.get(id) else {
@@ -4117,7 +4139,7 @@ fn render_chat_image(
                 ui.visuals().weak_text_color(),
             );
             if connected && transfer.is_none() && request.is_none() {
-                *request = Some(id.to_owned());
+                *request = Some(ImageRequest::automatic(id));
             }
         }
         return;
@@ -4144,13 +4166,23 @@ fn render_chat_image(
                 *viewer = Some(image_gallery::Gallery::new(name.to_owned(), image.clone()));
             }
         }
-        Err(error) => {
+        Err(ImageLoadError::ApprovalRequired(path)) => {
+            ui.weak("This image is outside the project folder.");
+            ui.add(egui::Label::new(RichText::new(path.escape_debug().to_string()).monospace()).wrap());
+            if ui
+                .add_enabled(connected && transfer.is_none(), Button::new("Preview this server file"))
+                .clicked()
+            {
+                *request = Some(ImageRequest { id: id.to_owned(), approved_path: Some(path.clone()) });
+            }
+        }
+        Err(ImageLoadError::Message(error)) => {
             ui.weak(error);
             if ui
                 .add_enabled(connected && transfer.is_none(), Button::new("Retry image"))
                 .clicked()
             {
-                *request = Some(id.to_owned());
+                *request = Some(ImageRequest::automatic(id));
             }
         }
     }
@@ -4935,30 +4967,33 @@ fn copy_row(ui: &mut Ui, row: &Message) {
     }
 }
 
-fn load_chat_image(host: &str, request: Value) -> Result<ImageFrames, String> {
-    let unavailable = || "Couldn’t load the image from the server.".to_owned();
+fn load_chat_image(host: &str, request: Value) -> Result<ImageFrames, ImageLoadError> {
+    let unavailable = || ImageLoadError::Message("Couldn’t load the image from the server.".into());
     let mut stream = Stream::open(host, request).ok_or_else(unavailable)?;
     let deadline = Instant::now() + Duration::from_secs(43);
     while Instant::now() < deadline {
         match stream.read() {
             Ok(Some(event)) => {
+                if let Some(path) = event["external_image"].as_str() {
+                    return Err(ImageLoadError::ApprovalRequired(path.to_owned()));
+                }
                 let encoded = event["image"].as_str().ok_or_else(|| {
-                    event["error"]
-                        .as_str()
-                        .map_or_else(unavailable, str::to_owned)
+                    event["error"].as_str().map_or_else(unavailable, |message| {
+                        ImageLoadError::Message(message.to_owned())
+                    })
                 })?;
                 let preview_size = if cfg!(target_os = "android") {
                     1024
                 } else {
                     1536
                 };
-                return decode_chat_frames(encoded, preview_size);
+                return decode_chat_frames(encoded, preview_size).map_err(ImageLoadError::Message);
             }
             Ok(None) => std::thread::sleep(Duration::from_millis(30)),
             Err(()) => return Err(unavailable()),
         }
     }
-    Err("Image preview timed out.".into())
+    Err(ImageLoadError::Message("Image preview timed out.".into()))
 }
 
 fn decode_chat_frames(encoded: &str, size: u32) -> Result<ImageFrames, String> {
@@ -5235,4 +5270,39 @@ mod desktop_sidebar_tests {
         assert!(shows(click(&mut draw, pos2(1133.0, 65.0)), "Desktops"));
         assert!(!shows(draw(vec![]), "Refresh desktops"));
     }
+}
+
+#[cfg(test)]
+#[test]
+fn outside_image_preview_requires_clicking_the_approved_path() {
+    use egui::{Event, PointerButton, RawInput, Shape};
+
+    let ctx = egui::Context::default();
+    let path = "/var/tmp/orb preview%20.png";
+    let id = "/var/tmp/orb%20preview%2520.png";
+    let mut images = HashMap::new();
+    images.insert(id.to_owned(), Err(ImageLoadError::ApprovalRequired(path.to_owned())));
+    let draw = |events| {
+        let mut request = None;
+        let output = ctx.run_ui(RawInput { events, ..Default::default() }, |ui| {
+            render_chat_image(ui, (id, "preview"), &images, None, true, &mut None, &mut request);
+        });
+        (request, output)
+    };
+    let (request, output) = draw(vec![]);
+    assert!(request.is_none());
+    let pos = output.shapes.iter().find_map(|item| match &item.shape {
+        Shape::Text(text) if text.galley.text() == "Preview this server file" => {
+            Some(text.pos + text.galley.size() * 0.5)
+        }
+        _ => None,
+    }).expect("outside image approval button");
+    let button = |pressed| Event::PointerButton {
+        pos, button: PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE,
+    };
+    draw(vec![Event::PointerMoved(pos), button(true)]);
+    let request = draw(vec![button(false)]).0.expect("explicit approval");
+    assert_eq!(request.id, id);
+    assert_eq!(request.payload("project"), json!({"mode":"chat_external_image","path":path}));
+    assert_eq!(ImageRequest::automatic(id).payload("project")["mode"], "chat_artifact");
 }

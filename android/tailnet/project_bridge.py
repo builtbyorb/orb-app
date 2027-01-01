@@ -109,6 +109,12 @@ def artifact_parts(url):
     return checked_parts(path[len(prefix):], "Invalid image reference.")
 
 
+class OutsideProjectFile(ValueError):
+    def __init__(self, path):
+        super().__init__("This file is outside the project folder.")
+        self.path = path
+
+
 def chat_file_location(url, pid=None):
     path = artifact_url_path(url)
     base = ARTIFACTS
@@ -125,16 +131,26 @@ def chat_file_location(url, pid=None):
         base = pathlib.Path(project[0])
         prefix = str(base).rstrip("/") + "/"
         if prefix == "/" or not base.is_absolute() or not path.startswith(prefix):
-            raise ValueError("This image is outside the project folder.")
+            raise OutsideProjectFile(path)
         parts = checked_parts(path[len(prefix):], "Invalid project image reference.")
     return base, parts
 
 
-def chat_artifact(url, pid=None):
-    base, parts = chat_file_location(url, pid)
+def read_supported_chat_image(base, parts):
     if pathlib.Path(parts[-1]).suffix.lower() not in (".png", ".apng", ".jpg", ".jpeg", ".webp", ".gif"):
         raise ValueError("This image format is unsupported.")
     return read_chat_image(base, parts)
+
+
+def chat_artifact(url, pid=None):
+    return read_supported_chat_image(*chat_file_location(url, pid))
+
+
+def chat_external_image(path):
+    if not path.startswith("/"):
+        raise ValueError("Choose an absolute image path on the server.")
+    parts = checked_parts(path[1:], "Invalid image reference.")
+    return read_supported_chat_image(pathlib.Path("/"), parts)
 
 
 def chat_attachment(url, preview=False, pid=None):
@@ -827,10 +843,16 @@ def main():
         except OSError:
             emit(dict(error="This attachment is unavailable on the server."))
         return
-    if mode in ("chat_media", "chat_artifact"):
+    if mode in ("chat_media", "chat_artifact", "chat_external_image"):
         try:
-            emit(chat_media(req["pid"], req["id"]) if mode == "chat_media"
-                 else chat_artifact(req["url"], req.get("pid")))
+            if mode == "chat_media":
+                emit(chat_media(req["pid"], req["id"]))
+            elif mode == "chat_artifact":
+                emit(chat_artifact(req["url"], req.get("pid")))
+            else:
+                emit(chat_external_image(req["path"]))
+        except OutsideProjectFile as error:
+            emit(dict(external_image=error.path))
         except OSError:
             emit(dict(error="This image is unavailable on the server."))
         return

@@ -44,23 +44,37 @@ class ChatMediaTest(unittest.TestCase):
             project.mkdir()
             runner.mkdir()
             (project / "sandy shore.png").write_bytes(png)
-            (home / "outside.png").write_bytes(png)
-            (project / "symlink.png").symlink_to(home / "outside.png")
+            (home / "outside%20image.png").write_bytes(png)
+            (home / "outside.txt").write_bytes(png)
+            (home / "linked.png").symlink_to(home / "outside%20image.png")
+            (project / "symlink.png").symlink_to(home / "outside%20image.png")
             with closing(sqlite3.connect(runner / "runner.sqlite")) as db, db:
                 db.execute("CREATE TABLE projects(pid TEXT PRIMARY KEY, root TEXT)")
                 db.execute("INSERT INTO projects VALUES (?, ?)", (pid, str(project)))
 
-            def preview(url, project_id=pid):
+            def request(**payload):
                 response = subprocess.check_output(
                     [sys.executable, ANDROID / "tailnet/project_bridge.py"],
-                    input=json.dumps(dict(mode="chat_artifact", pid=project_id, url=url)),
+                    input=json.dumps(payload),
                     text=True, env={**os.environ, "XDG_DATA_HOME": temp}, timeout=5,
                 )
                 return json.loads(response)
 
+            def preview(url, project_id=pid):
+                return request(mode="chat_artifact", pid=project_id, url=url)
+
+            def approved(path):
+                return request(mode="chat_external_image", path=path)
+
             result = preview(str(project / "sandy shore.png").replace(" ", "%20"))
             self.assertEqual(base64.b64decode(result["image"]), png)
-            self.assertIn("outside the project", preview(str(home / "outside.png"))["error"])
+            outside = str(home / "outside%20image.png")
+            self.assertEqual(preview(outside.replace("%", "%25")), {"external_image": outside})
+            self.assertEqual(base64.b64decode(approved(outside)["image"]), png)
+            self.assertIn("unavailable", approved(str(home / "linked.png"))["error"])
+            self.assertIn("unsupported", approved(str(home / "outside.txt"))["error"])
+            self.assertIn("Invalid image", approved(f"{project}/../outside%20image.png")["error"])
+            self.assertIn("absolute", approved("outside%20image.png")["error"])
             self.assertIn("Invalid project image", preview(f"{project}/%2e%2e/outside.png")["error"])
             self.assertIn("unavailable", preview(str(project / "symlink.png"))["error"])
             self.assertIn("unavailable", preview(str(project / "deleted.png"))["error"])
