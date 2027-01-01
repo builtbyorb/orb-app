@@ -378,7 +378,13 @@ impl Desktops {
         let default_host = inventory
             .iter()
             .find(|(_, _, status)| status.state == "ready");
-        let add_button = desktop_icon_button(ui, add, "New desktop", default_host.is_some());
+        let add_button = desktop_icon_button(
+            ui,
+            add,
+            "new-desktop",
+            "New desktop",
+            default_host.is_some(),
+        );
         let color = if add_button.enabled() {
             ACCENT
         } else {
@@ -515,7 +521,7 @@ fn host_header(ui: &mut Ui, host: &str, name: &str, busy: bool) {
     title
         .add(egui::Label::new(RichText::new(name).strong()).truncate())
         .on_hover_text(name);
-    let refresh_button = desktop_icon_button(ui, refresh, "Refresh desktops", !busy);
+    let refresh_button = desktop_icon_button(ui, refresh, "refresh-desktops", "Refresh desktops", !busy);
     let color = if refresh_button.enabled() {
         ui.visuals().text_color()
     } else {
@@ -527,10 +533,16 @@ fn host_header(ui: &mut Ui, host: &str, name: &str, busy: bool) {
     }
 }
 
-fn desktop_icon_button(ui: &mut Ui, rect: Rect, label: &str, enabled: bool) -> egui::Response {
+fn desktop_icon_button(
+    ui: &mut Ui,
+    rect: Rect,
+    id_salt: impl egui::AsIdSalt,
+    label: &str,
+    enabled: bool,
+) -> egui::Response {
     let child = UiBuilder::new().max_rect(rect);
     let action = ui.new_child(if enabled { child } else { child.disabled() });
-    let response = action.interact(rect, action.scope_id().with(label), Sense::click());
+    let response = action.interact(rect, action.scope_id().with(id_salt), Sense::click());
     response
         .widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, response.enabled(), label));
     let fill = Color32::from_gray(if response.hovered() || response.has_focus() {
@@ -742,7 +754,13 @@ fn desktop_card(
             Button::new(RichText::new(label).color(ACCENT)).corner_radius(0),
         )
         .clicked();
-    let options = desktop_icon_button(ui, options, "Desktop options", enabled);
+    let options = desktop_icon_button(
+        ui,
+        options,
+        ("desktop-options", &desktop.id),
+        "Desktop options",
+        enabled,
+    );
     for x in [-5.0, 0.0, 5.0] {
         ui.painter()
             .circle_filled(options.rect.center() + vec2(x, 0.0), 1.1, ACCENT);
@@ -1210,5 +1228,83 @@ fn read_frame(id: u64, events: Vec<Value>, buffer: &mut Vec<u8>) -> FrameReply {
         Some((b'S', _)) => Ok(None),
         Some((b'E', detail)) => Err(String::from_utf8_lossy(detail).into_owned()),
         _ => Err("Invalid desktop frame.".into()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use egui::{Event, Modifiers, PointerButton, RawInput, Shape};
+
+    #[test]
+    fn options_menu_selects_the_clicked_desktop_on_a_shared_host() {
+        let ctx = Context::default();
+        let screen = Rect::from_min_size(egui::Pos2::ZERO, vec2(640.0, 320.0));
+        let desktops = [
+            Desktop {
+                id: "first".into(),
+                name: "First".into(),
+                state: "stopped".into(),
+            },
+            Desktop {
+                id: "second".into(),
+                name: "Second".into(),
+                state: "running".into(),
+            },
+        ];
+        let draw = |events| {
+            let mut buttons = Vec::new();
+            let mut selected = None;
+            let output = ctx.run_ui(
+                RawInput {
+                    screen_rect: Some(screen),
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    egui::ScrollArea::vertical().show(ui, |ui| {
+                        for desktop in &desktops {
+                            let row = ui.available_rect_before_wrap();
+                            buttons.push(pos2(row.right() - 100.0, row.top() + 30.0));
+                            if desktop_card(
+                                ui,
+                                row.width(),
+                                "shared-host",
+                                desktop,
+                                desktop.state == "running",
+                                true,
+                            ) == Some(DesktopAction::EditLimits)
+                            {
+                                selected = Some(desktop.id.as_str());
+                            }
+                        }
+                    });
+                },
+            );
+            let edit = output.shapes.into_iter().find_map(|clip| match clip.shape {
+                Shape::Text(text) if text.galley.text() == "Edit resource limits" => {
+                    Some(text.pos + text.galley.size() * 0.5)
+                }
+                _ => None,
+            });
+            (buttons, edit, selected)
+        };
+        let button = |pos, pressed| Event::PointerButton {
+            pos,
+            button: PointerButton::Primary,
+            pressed,
+            modifiers: Modifiers::NONE,
+        };
+        let (buttons, _, _) = draw(vec![]);
+        for (pos, desktop) in buttons.into_iter().zip(&desktops) {
+            draw(vec![Event::PointerMoved(pos), button(pos, true)]);
+            draw(vec![button(pos, false)]);
+            let (_, edit, _) = draw(vec![]);
+            let edit = edit.expect("the clicked desktop opens a visible options menu");
+            draw(vec![Event::PointerMoved(edit), button(edit, true)]);
+            let (_, _, selected) = draw(vec![button(edit, false)]);
+            assert_eq!(selected, Some(desktop.id.as_str()));
+            assert!(draw(vec![]).1.is_none());
+        }
     }
 }
