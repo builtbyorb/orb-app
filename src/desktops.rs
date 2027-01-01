@@ -346,6 +346,7 @@ impl Desktops {
             .map(|(host, name)| {
                 let mut status = inventory(host).unwrap_or_default();
                 if ui.is_enabled()
+                    && !self.form.as_ref().is_some_and(|form| form.host == *host && form.pending.is_some())
                     && (self.hosts_seen.insert(host.clone()) || status.state == "idle")
                     && status.state != "working"
                     && request(host, &json!({"op":"list"}))
@@ -355,6 +356,14 @@ impl Desktops {
                 (host, name, status)
             })
             .collect();
+
+        // The snapshot predates any requests started by this frame's controls.
+        if let Some(form) = &mut self.form {
+            let status = inventory.iter().find(|(host, _, _)| **host == form.host);
+            if form.poll(status.map(|(_, _, status)| status)) {
+                self.form = None;
+            }
+        }
 
         let changed =
             crate::servers::status_search(ui, &mut self.query, search_id(), "Search desktops…");
@@ -567,9 +576,6 @@ fn desktop_modal(
     hosts: &[(&String, &String, Inventory)],
 ) -> bool {
     let current = hosts.iter().find(|(id, _, _)| *id == &form.host);
-    if form.poll(current.map(|(_, _, status)| status)) {
-        return true;
-    }
     let ctx = ui.ctx();
     let id = egui::Id::unique("desktop-resource-modal");
     let width = (safe.width() - 42.0).clamp(140.0, 370.0);
@@ -622,13 +628,15 @@ fn desktop_modal(
                     });
                 } else if status.is_some() && !supports {
                     ui.weak("Update Orb Desktop on this server to manage resource limits.");
-                } else if form.edit.is_some() && form.original.is_none() && form.pending.is_none()
-                    && ui.button("Retry loading limits").clicked()
-                {
-                    form.load_resources();
                 }
                 if let Some(error) = &form.error {
                     ui.colored_label(ACCENT, error);
+                    if supports && form.pending.is_none()
+                        && (form.maximum.is_none() || form.edit.is_some() && form.original.is_none())
+                        && ui.button("Retry loading limits").clicked()
+                    {
+                        form.load_resources();
+                    }
                 }
                 if form.pending.is_some() {
                     ui.weak(status.map_or("Contacting Orb Desktop…", |status| status.message.as_str()));
@@ -1235,6 +1243,38 @@ fn read_frame(id: u64, events: Vec<Value>, buffer: &mut Vec<u8>) -> FrameReply {
 mod tests {
     use super::*;
     use egui::{Event, Modifiers, PointerButton, RawInput, Shape};
+
+    #[test]
+    fn rendering_new_desktop_does_not_poll_the_previous_list_response() {
+        let ctx = Context::default();
+        let safe = Rect::from_min_size(egui::Pos2::ZERO, vec2(360.0, 720.0));
+        let host = "host".to_owned();
+        let label = "Host".to_owned();
+        let stale = Inventory {
+            state: "ready".into(),
+            supports_resources: true,
+            ..Inventory::default()
+        };
+        let snapshots = [(&host, &label, stale)];
+        let mut form = DesktopForm::new(host.clone());
+        form.pending = Some(FormOperation::Loading);
+        let _ = ctx.run_ui(
+            RawInput { screen_rect: Some(safe), ..Default::default() },
+            |ui| assert!(!desktop_modal(ui, safe, &mut form, &snapshots)),
+        );
+        assert!(matches!(form.pending, Some(FormOperation::Loading)));
+        assert!(form.error.is_none());
+
+        let maximum = Limits { cpu: 12.0, ram: 15671, pids: 65536, fps: 120, threaded: true };
+        let response = Inventory {
+            result: Some(json!({"limits":null, "maximum":maximum})),
+            state: "ready".into(),
+            ..Inventory::default()
+        };
+        assert!(!form.poll(Some(&response)));
+        assert_eq!(form.maximum, Some(maximum));
+        assert!(form.error.is_none());
+    }
 
     #[test]
     fn options_menu_selects_the_clicked_desktop_on_a_shared_host() {
