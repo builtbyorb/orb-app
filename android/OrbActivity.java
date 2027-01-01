@@ -741,6 +741,30 @@ public final class OrbActivity extends NativeActivity {
         return key.startsWith("ssh-ed25519 ") && copyText("Orb SSH public key", key);
     }
 
+    public String readSshClipboardText() {
+        try {
+            ClipboardManager clipboard = getSystemService(ClipboardManager.class);
+            ClipData clip = clipboard == null ? null : clipboard.getPrimaryClip();
+            CharSequence text = clip == null || clip.getItemCount() == 0
+                    ? null : clip.getItemAt(0).getText();
+            if (text != null) {
+                String value = text.toString();
+                int end = value.length();
+                while (end > 0 && (value.charAt(end - 1) == '\r' || value.charAt(end - 1) == '\n')) {
+                    end--;
+                }
+                value = value.substring(0, end);
+                if (!value.isEmpty() && value.indexOf('\r') < 0
+                        && value.indexOf('\n') < 0 && value.indexOf(0) < 0) return value;
+            }
+        } catch (RuntimeException ignored) {
+            // The foreground window can lose clipboard access while switching apps.
+        }
+        runOnUiThread(() -> Toast.makeText(this, "Copy a single line of text first.",
+                Toast.LENGTH_SHORT).show());
+        return null;
+    }
+
     public boolean copyOrbText(String text) {
         return copyText("Orb text", text);
     }

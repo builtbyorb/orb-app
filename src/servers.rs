@@ -543,7 +543,12 @@ impl Servers {
         }
     }
 
-    pub fn show(&mut self, ui: &mut Ui, tailnet: &TailnetState) -> bool {
+    pub fn show(
+        &mut self,
+        ui: &mut Ui,
+        tailnet: &TailnetState,
+        #[cfg(target_os = "android")] activity: &crate::OrbPlatform,
+    ) -> bool {
         let tailnet_connected = *tailnet == TailnetState::Connected;
         if let Some(message) = &self.feedback {
             ui.colored_label(MUTED, message);
@@ -655,14 +660,21 @@ impl Servers {
                 ui.add_space(14.0);
                 let enabled = !self.sessions.contains_key(&form.peer.id);
                 ui.add_enabled_ui(enabled, |ui| {
-                    field(ui, "Username", &mut form.username, "e.g. renz", false);
-                    field(ui, "SSH port", &mut form.port, "22", false);
+                    #[cfg(target_os = "android")]
+                    let read_clipboard = || read_ssh_clipboard(activity).ok().flatten();
+                    #[cfg(target_os = "android")]
+                    let paste = Some(&read_clipboard as &dyn Fn() -> Option<String>);
+                    #[cfg(target_os = "linux")]
+                    let paste = None;
+                    field(ui, "Username", &mut form.username, "e.g. renz", false, paste);
+                    field(ui, "SSH port", &mut form.port, "22", false, paste);
                     field(
                         ui,
                         "Password",
                         &mut form.password,
                         "SSH password",
                         !form.reveal,
+                        paste,
                     );
                     ui.checkbox(&mut form.reveal, "Show password");
                     ui.colored_label(MUTED, "Used once to install Orb’s public key.");
@@ -1102,8 +1114,54 @@ fn save_profiles(root: &Path, profiles: &BTreeMap<String, Profile>) -> io::Resul
     save_json(&root.join("ssh-profiles.json"), profiles)
 }
 
-fn field(ui: &mut Ui, label: &str, value: &mut String, hint: &str, secret: bool) {
-    let label = ui.colored_label(MUTED, label);
+#[cfg(target_os = "android")]
+fn read_ssh_clipboard(activity: &crate::OrbPlatform) -> jni::errors::Result<Option<String>> {
+    use jni::{jni_sig, jni_str, objects::{JObject, JString}};
+
+    let vm = unsafe { jni::JavaVM::from_raw(activity.vm_as_ptr().cast()) };
+    let raw = activity.activity_as_ptr() as jni::sys::jobject;
+    vm.attach_current_thread(|env| {
+        let activity = unsafe { env.as_cast_raw::<JObject>(&raw)? };
+        let text = env.call_method(
+            activity,
+            jni_str!("readSshClipboardText"),
+            jni_sig!("()Ljava/lang/String;"),
+            &[],
+        )?.l()?;
+        if text.is_null() {
+            return Ok(None);
+        }
+        Ok(Some(env.cast_local::<JString>(text)?.try_to_string(env)?))
+    })
+}
+
+fn field(
+    ui: &mut Ui,
+    name: &str,
+    value: &mut String,
+    hint: &str,
+    secret: bool,
+    paste: Option<&dyn Fn() -> Option<String>>,
+) {
+    let label = if let Some(read_clipboard) = paste {
+        ui.horizontal(|ui| {
+            let label = ui.colored_label(MUTED, name);
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                let button = ui.add_sized([62.0, 30.0], Button::new("Paste").corner_radius(0));
+                button.widget_info(|| {
+                    egui::WidgetInfo::labeled(egui::Role::Button, button.enabled(), format!("Paste {name}"))
+                });
+                if button.clicked() && let Some(text) = read_clipboard() {
+                    use zeroize::Zeroize;
+                    value.zeroize();
+                    *value = text;
+                }
+            });
+            label
+        }).inner
+    } else {
+        ui.colored_label(MUTED, name)
+    };
     let width = ui.available_width();
     Frame::NONE
         .fill(Color32::from_rgb(25, 25, 28))
@@ -1574,4 +1632,54 @@ fn sparkline(ui: &mut Ui, series: &VecDeque<f32>, color: Color32) {
         .collect();
     ui.painter()
         .add(egui::Shape::line(points, Stroke::new(1.25, color)));
+}
+
+#[cfg(test)]
+#[test]
+fn ssh_paste_reads_only_the_clicked_field_and_keeps_password_masked() {
+    let ctx = egui::Context::default();
+    let mut username = String::from("fixture-user");
+    let mut password = String::new();
+    let reads = std::cell::Cell::new(0);
+    let read = || {
+        reads.set(reads.get() + 1);
+        Some("dummy paste text".into())
+    };
+    let mut draw = |events| {
+        ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(360.0, 640.0))),
+                events,
+                ..Default::default()
+            },
+            |ui| {
+                field(ui, "Username", &mut username, "", false, Some(&read));
+                field(ui, "Password", &mut password, "", true, Some(&read));
+            },
+        )
+    };
+    let first = draw(vec![]);
+    assert_eq!(reads.get(), 0);
+    let pos = first.shapes.iter().filter_map(|shape| match &shape.shape {
+        egui::Shape::Text(text) if text.galley.text() == "Paste" => {
+            Some(text.pos + text.galley.size() * 0.5)
+        }
+        _ => None,
+    }).last().expect("password paste button");
+    let button = |pressed| egui::Event::PointerButton {
+        pos,
+        button: egui::PointerButton::Primary,
+        pressed,
+        modifiers: egui::Modifiers::NONE,
+    };
+    draw(vec![egui::Event::PointerMoved(pos), button(true)]);
+    draw(vec![button(false)]);
+    let output = draw(vec![]);
+    assert_eq!(reads.get(), 1);
+    assert_eq!(username, "fixture-user");
+    assert_eq!(password, "dummy paste text");
+    assert!(!output.shapes.iter().any(|shape| matches!(
+        &shape.shape,
+        egui::Shape::Text(text) if text.galley.text().contains("dummy paste text")
+    )));
 }

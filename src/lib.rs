@@ -684,7 +684,12 @@ impl Orb {
                 .layout(Layout::top_down(Align::Min)),
             |ui| {
                 if server_page && !nested {
-                    if self.servers.show(ui, self.tailnet.state()) {
+                    if self.servers.show(
+                        ui,
+                        self.tailnet.state(),
+                        #[cfg(target_os = "android")]
+                        &self.activity,
+                    ) {
                         self.page = Page::Settings;
                     }
                     return;
@@ -710,7 +715,12 @@ impl Orb {
                     .auto_shrink([false, true])
                     .show(ui, |ui| {
                         if self.page == Page::Server {
-                            if self.servers.show(ui, self.tailnet.state()) {
+                            if self.servers.show(
+                                ui,
+                                self.tailnet.state(),
+                                #[cfg(target_os = "android")]
+                                &self.activity,
+                            ) {
                                 self.page = Page::Settings;
                             }
                             return;
