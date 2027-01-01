@@ -182,6 +182,7 @@ struct Catalog {
     expanded: Option<bool>,
     search_expanded: Option<bool>,
     activity: HashMap<String, ProjectActivity>,
+    recent: HashMap<String, u64>,
     activity_stream: Option<Stream>,
     next_activity: Option<Instant>,
     next_home_catalog: Option<Instant>,
@@ -219,6 +220,7 @@ impl Catalog {
                 }
                 if let Ok(items) = serde_json::from_value(event["projects"].clone()) {
                     self.items = items;
+                    self.sort_projects();
                 }
             }
             Err(()) => self.error = Some("Couldn’t load projects over SSH.".into()),
@@ -245,13 +247,30 @@ impl Catalog {
             }
         }
         let update = match self.activity_stream.as_mut().map(Stream::read) {
-            Some(Ok(Some(event))) => serde_json::from_value(event["activity"].clone()).ok(),
+            Some(Ok(Some(event))) => {
+                if let Ok(recent) = serde_json::from_value(event["recent"].clone())
+                    && self.recent != recent
+                {
+                    self.recent = recent;
+                    self.sort_projects();
+                }
+                serde_json::from_value(event["activity"].clone()).ok()
+            }
             Some(Err(())) => None,
             _ => return,
         };
         self.activity_stream = None;
         self.activity_known = update.is_some();
         self.activity = update.unwrap_or_default();
+    }
+
+    fn sort_projects(&mut self) {
+        self.items.sort_by_cached_key(|project| {
+            (
+                std::cmp::Reverse(self.recent.get(&project.pid).copied()),
+                project.name.to_lowercase(),
+            )
+        });
     }
 }
 
@@ -5305,4 +5324,22 @@ fn outside_image_preview_requires_clicking_the_approved_path() {
     assert_eq!(request.id, id);
     assert_eq!(request.payload("project"), json!({"mode":"chat_external_image","path":path}));
     assert_eq!(ImageRequest::automatic(id).payload("project")["mode"], "chat_artifact");
+}
+
+#[cfg(test)]
+#[test]
+fn ranks_recent_projects_before_alphabetical_untouched_projects() {
+    let mut catalog = Catalog {
+        items: ["Zebra", "Alpha", "Middle", "Recent"]
+            .into_iter()
+            .map(|name| Project { pid: name.into(), root: String::new(), name: name.into() })
+            .collect(),
+        recent: HashMap::from([("Recent".into(), 2), ("Middle".into(), 4)]),
+        ..Catalog::default()
+    };
+    catalog.sort_projects();
+    assert_eq!(
+        catalog.items.iter().map(|project| project.name.as_str()).collect::<Vec<_>>(),
+        ["Middle", "Recent", "Alpha", "Zebra"]
+    );
 }

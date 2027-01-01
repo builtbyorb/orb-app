@@ -358,6 +358,24 @@ def project_activity():
 
 
 
+def recent_project_activity():
+    # Runner revisions are comparable across projects on the same server.
+    # While a turn runs, use its prompt revision so streamed updates do not
+    # keep moving the project above newer prompts in other projects.
+    rows = read_db(RUNNER / "runner.sqlite", """
+        WITH working AS (SELECT DISTINCT pid FROM queue WHERE started = 1)
+        SELECT p.pid, (
+            SELECT m.revision FROM messages m WHERE m.pid = p.pid AND (
+                json_extract(m.data, '$.role') = 'user' OR (
+                    w.pid IS NULL AND json_extract(m.data, '$.role') IN ('assistant', 'error')
+                )
+            ) ORDER BY m.revision DESC LIMIT 1
+        ) FROM projects p LEFT JOIN working w ON w.pid = p.pid
+    """)
+    return {pid: revision for pid, revision in rows
+            if PROJECT.fullmatch(pid) and isinstance(revision, int) and revision > 0}
+
+
 def completed_turns(turns):
     if not isinstance(turns, list) or len(turns) > 128:
         raise ValueError("Invalid turn status request.")
@@ -820,7 +838,7 @@ def main():
         emit(browse_folders(req.get("root")))
         return
     if mode == "activity":
-        emit(dict(activity=project_activity()))
+        emit(dict(activity=project_activity(), recent=recent_project_activity()))
         return
     if mode == "chat_preferences":
         emit(chat_preferences(req["pid"], req["changes"], req.get("defaults", {})))
