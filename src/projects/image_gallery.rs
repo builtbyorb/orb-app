@@ -3,29 +3,69 @@ use eframe::egui::{
     PointerButton, Pos2, Rect, RichText, Sense, Stroke, TextureHandle, Vec2, pos2, vec2,
 };
 
+use std::{
+    cell::RefCell,
+    rc::Rc,
+    time::{Duration, Instant},
+};
+
 const MAX_ZOOM: f32 = 8.0;
 const ZOOM_STEP: f32 = 1.25;
 
 #[derive(Clone)]
-pub(super) struct Preview {
-    pub(super) thumbnail: TextureHandle,
-    frames: std::sync::Arc<super::ImageFrames>,
+pub(super) struct Preview(Rc<RefCell<Playback>>);
+
+struct Playback {
+    texture: TextureHandle,
+    frames: super::ImageFrames,
+    started: Instant,
+    index: usize,
+    cycle: u128,
 }
 
 impl Preview {
     pub(super) fn new(ctx: &egui::Context, id: &str, frames: super::ImageFrames) -> Self {
-        Self {
-            thumbnail: ctx.load_texture(id, frames[0].0.clone(), egui::TextureOptions::LINEAR),
-            frames: std::sync::Arc::new(frames),
-        }
+        let texture = ctx.load_texture(id, frames[0].0.clone(), egui::TextureOptions::LINEAR);
+        let cycle = frames.iter().map(|(_, delay)| delay.as_millis()).sum();
+        Self(Rc::new(RefCell::new(Playback {
+            texture,
+            frames: if frames.len() > 1 { frames } else { Vec::new() },
+            started: Instant::now(),
+            index: 0,
+            cycle,
+        })))
     }
+
+    pub(super) fn texture(&self, ctx: &egui::Context) -> TextureHandle {
+        let mut playback = self.0.borrow_mut();
+        if playback.cycle > 0 && !playback.frames.is_empty() {
+            let elapsed = playback.started.elapsed().as_millis() % playback.cycle;
+            let (index, remaining) = timed_frame(&playback.frames, elapsed);
+            if index != playback.index {
+                let frame = playback.frames[index].0.clone();
+                playback.texture.set(frame, egui::TextureOptions::LINEAR);
+                playback.index = index;
+            }
+            ctx.request_repaint_after(Duration::from_millis(remaining as u64));
+        }
+        playback.texture.clone()
+    }
+}
+
+fn timed_frame(frames: &super::ImageFrames, mut elapsed: u128) -> (usize, u128) {
+    for (index, (_, delay)) in frames.iter().enumerate() {
+        let length = delay.as_millis();
+        if elapsed < length {
+            return (index, length - elapsed);
+        }
+        elapsed -= length;
+    }
+    (0, 1)
 }
 
 pub(super) struct Gallery {
     title: String,
     preview: Preview,
-    animation: Option<(usize, TextureHandle)>,
-    started: std::time::Instant,
     zoom: f32,
     offset: Vec2,
 }
@@ -35,43 +75,13 @@ impl Gallery {
         Self {
             title,
             preview,
-            animation: None,
-            started: std::time::Instant::now(),
             zoom: 1.0,
             offset: Vec2::ZERO,
         }
     }
 
     pub(super) fn show(&mut self, ctx: &egui::Context, bounds: Rect) -> bool {
-        let frames = &self.preview.frames;
-        if frames.len() > 1 {
-            let cycle: u128 = frames.iter().map(|(_, delay)| delay.as_millis()).sum();
-            let mut elapsed = self.started.elapsed().as_millis() % cycle;
-            for (index, (image, delay)) in frames.iter().enumerate() {
-                if elapsed < delay.as_millis() {
-                    if let Some((current, texture)) = &mut self.animation {
-                        if *current != index {
-                            texture.set(image.clone(), egui::TextureOptions::LINEAR);
-                            *current = index;
-                        }
-                    } else {
-                        self.animation = Some((
-                            index,
-                            ctx.load_texture(
-                                "GIF frame",
-                                image.clone(),
-                                egui::TextureOptions::LINEAR,
-                            ),
-                        ));
-                    }
-                    ctx.request_repaint_after(std::time::Duration::from_millis(
-                        (delay.as_millis() - elapsed) as u64,
-                    ));
-                    break;
-                }
-                elapsed -= delay.as_millis();
-            }
-        }
+        let texture = self.preview.texture(ctx);
         let width = (bounds.width() - 50.0).clamp(160.0, 1220.0);
         let height = (bounds.height() - 112.0).clamp(110.0, 830.0);
         // Size and position within the chat's safe area, including on Android.
@@ -187,10 +197,6 @@ impl Gallery {
                     response.on_hover_cursor(cursor);
                 }
 
-                let texture = self
-                    .animation
-                    .as_ref()
-                    .map_or(&self.preview.thumbnail, |(_, texture)| texture);
                 let original = texture.resolution_vec2();
                 let fit_scale = (canvas.width() / original.x).min(canvas.height() / original.y);
                 let size = original * (fit_scale * self.zoom);
@@ -222,6 +228,17 @@ fn clamp_offset(offset: Vec2, image: Vec2, canvas: Vec2) -> Vec2 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn chooses_the_next_frame_on_its_boundary() {
+        let frame = egui::ColorImage::filled([1, 1], Color32::WHITE);
+        let frames = vec![
+            (frame.clone(), Duration::from_millis(50)),
+            (frame, Duration::from_millis(70)),
+        ];
+        assert_eq!(timed_frame(&frames, 49), (0, 1));
+        assert_eq!(timed_frame(&frames, 50), (1, 70));
+    }
 
     #[test]
     fn panning_keeps_the_image_in_view() {

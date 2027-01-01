@@ -20,9 +20,9 @@ Open **Notifications** to see new completed or failed runs from connected projec
 
 ## Chat attachments
 
-Files linked by Codex appear beneath the reply. Open images in the gallery, use **Preview** for video, audio, PDFs, and common text files, or choose **Save file**. Animated GIFs play in the gallery. Android uses the system save dialog. Linux saves to the configured Downloads folder.
+Files linked by Codex appear beneath the reply. Open images in the gallery, use **Preview** for video, audio, PDFs, and common text files, or choose **Save file**. Animated GIFs, animated WebP, and APNG play directly in chat and in the image gallery. Orb can show the first frame of large animations. Android uses the system save dialog. Linux saves to the configured Downloads folder.
 
-On Linux, audio attachments play directly in chat with play, pause, and seek controls. On Arch Linux, media preview uses `python-gobject`, `gtk3`, and `webkit2gtk-4.1` with GStreamer codec plugins for the file format. PDF preview uses `poppler` and the GTK viewer.
+On Linux, audio and video play directly in chat. Playback uses `python-gobject` and GStreamer codec plugins for the file format. If the project server has FFmpeg, video cards can show the first frame before playback. PDF preview uses `poppler` and the GTK viewer.
 
 ## Using Orb on more than one device
 

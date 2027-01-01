@@ -497,7 +497,7 @@ struct Chat {
     attempt: Option<(String, bool, Vec<String>, String)>,
     attachment_dir: Option<PathBuf>,
     #[cfg(target_os = "linux")]
-    inline_audio: attachments::Audio,
+    inline_media: attachments::MediaPlayer,
     pick_files: bool,
     viewer_wait: Option<(String, Instant)>,
     inventory_requested: bool,
@@ -541,7 +541,7 @@ impl Chat {
             attempt: None,
             attachment_dir,
             #[cfg(target_os = "linux")]
-            inline_audio: attachments::Audio::default(),
+            inline_media: attachments::MediaPlayer::default(),
             pick_files: false,
             viewer_wait: None,
             inventory_requested: false,
@@ -3328,7 +3328,7 @@ fn chat_view(
     }
     attachments::show_error(ui);
     #[cfg(target_os = "linux")]
-    chat.inline_audio.poll(ui.ctx());
+    chat.inline_media.poll(ui.ctx());
     let mut preview = None;
     if !chat.joined
         && busy
@@ -4017,11 +4017,16 @@ fn render_visible_messages(
                 for path in &formatted.attachments {
                     attachments::card(
                         ui,
-                        &chat.selected.host,
-                        path,
+                        &attachments::Source {
+                            host: chat.selected.host.clone(),
+                            pid: chat.selected.project.pid.clone(),
+                            path: path.clone(),
+                        },
                         chat.attachment_dir.as_deref(),
                         #[cfg(target_os = "linux")]
-                        &mut chat.inline_audio,
+                        &mut chat.inline_media,
+                        #[cfg(target_os = "linux")]
+                        chat.joined,
                     );
                 }
                 for path in &formatted.images {
@@ -4097,9 +4102,9 @@ fn render_chat_image(
     };
     match available {
         Ok(image) => {
-            let texture = &image.thumbnail;
             let (rect, response) = ui.allocate_exact_size(size, egui::Sense::click());
             if ui.is_rect_visible(rect) {
+                let texture = image.texture(ui.ctx());
                 let original = texture.resolution_vec2();
                 let scale = (size.x / original.x).min(size.y / original.y);
                 ui.painter().image(
@@ -4523,7 +4528,9 @@ fn message_row(ui: &mut Ui, row: &mut Message, markdown: &mut egui_commonmark::C
         let formatted = row
             .formatted
             .get_or_insert_with(|| prepare_markdown(&row.text));
-        if formatted.text.trim().is_empty() && !formatted.images.is_empty() {
+        if formatted.text.trim().is_empty()
+            && (!formatted.images.is_empty() || !formatted.attachments.is_empty())
+        {
             return;
         }
     }
@@ -4672,9 +4679,17 @@ fn artifact_image(path: &str) -> bool {
     filename.rsplit_once('.').is_some_and(|(_, suffix)| {
         matches!(
             suffix.to_ascii_lowercase().as_str(),
-            "png" | "jpg" | "jpeg" | "webp" | "gif"
+            "png" | "apng" | "jpg" | "jpeg" | "webp" | "gif"
         )
     })
+}
+
+fn is_playable_attachment(path: &str) -> bool {
+    absolute_image_path(path)
+        && attachments::extension(path)
+            .as_deref()
+            .and_then(attachments::media_type)
+            .is_some()
 }
 
 fn prepare_markdown(source: &str) -> ChatMarkdown {
@@ -4709,12 +4724,13 @@ fn prepare_markdown(source: &str) -> ChatMarkdown {
                 if absolute_image_path(path) {
                     out.push_str(&source[at..span.start]);
                     at = span.end;
-                    if (artifact_image(path) || !path.starts_with("/mnt/data/"))
+                    if (artifact_image(path)
+                        || !path.starts_with("/mnt/data/") && !is_playable_attachment(path))
                         && !images.iter().any(|image| image == path)
                     {
                         images.push(path.to_owned());
                     }
-                    if path.starts_with("/mnt/data/")
+                    if (path.starts_with("/mnt/data/") || is_playable_attachment(path))
                         && !attachments.iter().any(|file| file == path)
                     {
                         attachments.push(path.to_owned());
@@ -4744,7 +4760,9 @@ fn prepare_markdown(source: &str) -> ChatMarkdown {
                 {
                     images.push(path.to_owned());
                 }
-                if path.starts_with("/mnt/data/") && !attachments.iter().any(|file| file == path) {
+                if (path.starts_with("/mnt/data/") || is_playable_attachment(path))
+                    && !attachments.iter().any(|file| file == path)
+                {
                     attachments.push(path.to_owned());
                 }
                 literal += 1;
@@ -4923,24 +4941,54 @@ fn load_chat_image(host: &str, request: Value) -> Result<ImageFrames, String> {
 
 fn decode_chat_frames(encoded: &str, size: u32) -> Result<ImageFrames, String> {
     use image::{AnimationDecoder, ImageDecoder};
-    let invalid = |_| "Couldn’t decode the GIF.".to_owned();
+    let invalid = |_| "Couldn’t decode this image.".to_owned();
     let data = base64::engine::general_purpose::STANDARD
         .decode(encoded)
         .map_err(|_| "Invalid image preview.".to_owned())?;
-    if !matches!(image::guess_format(&data), Ok(image::ImageFormat::Gif)) {
-        return decode_image_limited(encoded, 8192, 128 * 1024 * 1024, size)
-            .map(|image| vec![(image, Duration::ZERO)]);
-    }
-    let mut decoder =
-        image::codecs::gif::GifDecoder::new(std::io::Cursor::new(data)).map_err(invalid)?;
+    let format = image::guess_format(&data).map_err(invalid)?;
+    let image_data = std::io::Cursor::new(data.as_slice());
     let mut limits = image::Limits::default();
     limits.max_image_width = Some(4096);
     limits.max_image_height = Some(4096);
     limits.max_alloc = Some(96 * 1024 * 1024);
-    decoder.set_limits(limits).map_err(invalid)?;
+    let animation = match format {
+        image::ImageFormat::Gif => {
+            let mut decoder = image::codecs::gif::GifDecoder::new(image_data).map_err(invalid)?;
+            decoder.set_limits(limits).map_err(invalid)?;
+            Some(decoder.into_frames())
+        }
+        image::ImageFormat::WebP => {
+            let mut decoder = image::codecs::webp::WebPDecoder::new(image_data).map_err(invalid)?;
+            if decoder.has_animation() {
+                decoder.set_limits(limits).map_err(invalid)?;
+                Some(decoder.into_frames())
+            } else {
+                None
+            }
+        }
+        image::ImageFormat::Png => {
+            let mut png_limits = limits;
+            png_limits.max_image_width = Some(8192);
+            png_limits.max_image_height = Some(8192);
+            png_limits.max_alloc = Some(128 * 1024 * 1024);
+            let decoder = image::codecs::png::PngDecoder::with_limits(image_data, png_limits)
+                .map_err(invalid)?;
+            let (width, height) = decoder.dimensions();
+            if width <= 4096 && height <= 4096 && decoder.is_apng().map_err(invalid)? {
+                Some(decoder.apng().map_err(invalid)?.into_frames())
+            } else {
+                None
+            }
+        }
+        _ => None,
+    };
+    let Some(animation) = animation else {
+        return decode_image_limited(encoded, 8192, 128 * 1024 * 1024, size)
+            .map(|image| vec![(image, Duration::ZERO)]);
+    };
     let mut frames = Vec::new();
     let mut bytes = 0;
-    for frame in decoder.into_frames().take(601) {
+    for frame in animation.take(601) {
         let frame = frame.map_err(invalid)?;
         let (numerator, denominator) = frame.delay().numer_denom_ms();
         let delay = Duration::from_secs_f64(f64::from(numerator) / f64::from(denominator) / 1000.0)
@@ -4949,8 +4997,9 @@ fn decode_chat_frames(encoded: &str, size: u32) -> Result<ImageFrames, String> {
             .thumbnail(size.min(768), size.min(768))
             .into_rgba8();
         bytes += rgba.as_raw().len();
-        if bytes > 64 * 1024 * 1024 || frames.len() == 600 {
-            return Err("This GIF is too large to animate.".into());
+        if bytes > 24 * 1024 * 1024 || frames.len() == 600 {
+            frames.truncate(1);
+            break;
         }
         frames.push((
             egui::ColorImage::from_rgba_unmultiplied(
@@ -4961,7 +5010,7 @@ fn decode_chat_frames(encoded: &str, size: u32) -> Result<ImageFrames, String> {
         ));
     }
     if frames.is_empty() {
-        return Err("This GIF contains no frames.".into());
+        return Err("This animation contains no frames.".into());
     }
     Ok(frames)
 }
@@ -5010,6 +5059,23 @@ fn previews_markdown_images_from_the_project_folder() {
     assert_eq!(result.images, [path]);
     let result = prepare_markdown("![Island](https://example.com/screenshot.png)");
     assert!(result.images.is_empty());
+}
+
+#[cfg(test)]
+#[test]
+fn recognizes_playable_links_and_embeds_without_treating_source_as_video() {
+    let video = "/home/example/project/Three%20Moons.mp4";
+    let result = prepare_markdown(&format!("[Watch]({video})"));
+    assert_eq!(result.attachments, [video]);
+    assert!(result.images.is_empty());
+
+    let result = prepare_markdown(&format!("![Watch]({video})"));
+    assert_eq!(result.attachments, [video]);
+    assert!(result.images.is_empty());
+    assert!(result.text.is_empty());
+
+    let result = prepare_markdown("[Source](/home/example/project/main.ts)");
+    assert!(result.attachments.is_empty());
 }
 
 #[cfg(all(test, target_os = "linux"))]

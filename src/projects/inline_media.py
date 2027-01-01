@@ -1,4 +1,4 @@
-"""Headless GStreamer transport for Orb's in-chat audio controls."""
+"""Headless GStreamer transport for Orb's in-chat media controls."""
 import json
 from pathlib import Path
 import sys
@@ -7,15 +7,26 @@ from threading import Thread
 import gi
 
 gi.require_version("Gst", "1.0")
-from gi.repository import GLib, Gst
+gi.require_version("GstVideo", "1.0")
+from gi.repository import GLib, Gst, GstVideo
 
 Gst.init(None)
 player = Gst.ElementFactory.make("playbin")
 if player is None:
-    raise RuntimeError("GStreamer audio playback is unavailable.")
+    raise RuntimeError("GStreamer playback is unavailable.")
 player.set_property("uri", Path(sys.argv[1]).resolve().as_uri())
-# Enable the audio stream and software volume only.
-player.set_property("flags", 2 | 16)
+video = len(sys.argv) > 2 and sys.argv[2] == "video"
+# Enable only the selected streams and software volume.
+player.set_property("flags", (1 if video else 0) | 2 | 16)
+if video:
+    sink_bin = Gst.parse_bin_from_description(
+        "videoscale ! videoconvert ! "
+        "video/x-raw,format=RGBA,pixel-aspect-ratio=1/1,width=[1,960],height=[1,540] ! "
+        "appsink name=frames max-buffers=1 drop=true sync=true",
+        True,
+    )
+    frames = sink_bin.get_by_name("frames")
+    player.set_property("video-sink", sink_bin)
 loop = GLib.MainLoop()
 playing = True
 ended = False
@@ -24,6 +35,34 @@ last_status = None
 
 def report(**state):
     print(json.dumps(state), flush=True)
+
+
+def emit_frame():
+    sample = frames.emit("try-pull-sample" if playing else "try-pull-preroll", 0)
+    if sample is None:
+        return GLib.SOURCE_CONTINUE
+    info = GstVideo.VideoInfo.new_from_caps(sample.get_caps())
+    buffer = sample.get_buffer()
+    success, mapped = buffer.map(Gst.MapFlags.READ)
+    if success:
+        try:
+            width, height = info.width, info.height
+            row_len = width * 4
+            start, stride = info.offset[0], info.stride[0]
+            data = mapped.data
+            if stride == row_len:
+                payload = data[start:start + row_len * height]
+            else:
+                payload = b"".join(data[start + stride * y:start + stride * y + row_len]
+                                   for y in range(height))
+            if len(payload) != row_len * height:
+                return GLib.SOURCE_CONTINUE
+            report(frame=[width, height])
+            sys.stdout.buffer.write(payload)
+            sys.stdout.buffer.flush()
+        finally:
+            buffer.unmap(mapped)
+    return GLib.SOURCE_CONTINUE
 
 
 def milliseconds(query):
@@ -82,9 +121,11 @@ bus.add_signal_watch()
 bus.connect("message", bus_message)
 Thread(target=read_commands, daemon=True).start()
 GLib.timeout_add(200, state)
+if video:
+    GLib.timeout_add(33, emit_frame)
 try:
     if player.set_state(Gst.State.PLAYING) == Gst.StateChangeReturn.FAILURE:
-        report(error="Couldn’t start audio playback.")
+        report(error="Couldn’t start playback.")
     else:
         loop.run()
 finally:

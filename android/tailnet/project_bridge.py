@@ -109,7 +109,7 @@ def artifact_parts(url):
     return checked_parts(path[len(prefix):], "Invalid image reference.")
 
 
-def chat_artifact(url, pid=None):
+def chat_file_location(url, pid=None):
     path = artifact_url_path(url)
     base = ARTIFACTS
     if path.startswith("/mnt/data/"):
@@ -127,15 +127,20 @@ def chat_artifact(url, pid=None):
         if prefix == "/" or not base.is_absolute() or not path.startswith(prefix):
             raise ValueError("This image is outside the project folder.")
         parts = checked_parts(path[len(prefix):], "Invalid project image reference.")
-    if pathlib.Path(parts[-1]).suffix.lower() not in (".png", ".jpg", ".jpeg", ".webp", ".gif"):
+    return base, parts
+
+
+def chat_artifact(url, pid=None):
+    base, parts = chat_file_location(url, pid)
+    if pathlib.Path(parts[-1]).suffix.lower() not in (".png", ".apng", ".jpg", ".jpeg", ".webp", ".gif"):
         raise ValueError("This image format is unsupported.")
     return read_chat_image(base, parts)
 
 
-def chat_attachment(url, preview=False):
-    parts = artifact_parts(url)
+def chat_attachment(url, preview=False, pid=None):
+    base, parts = chat_file_location(url, pid)
     with ExitStack() as stack:
-        file, before = open_chat_file(ARTIFACTS, parts, stack)
+        file, before = open_chat_file(base, parts, stack)
         remaining = min(before.st_size, 32 * 1024) if preview else before.st_size
         emit(dict(name=parts[-1], size=before.st_size))
         while remaining:
@@ -150,6 +155,42 @@ def chat_attachment(url, preview=False):
         ):
             raise ValueError("The attachment changed. Restart the transfer.")
         emit(dict(complete=True))
+
+
+VIDEO_CONTAINERS = {
+    ".mp4": "mov", ".m4v": "mov", ".mov": "mov",
+    ".webm": "matroska", ".mkv": "matroska", ".ogv": "ogg",
+    ".avi": "avi", ".flv": "flv", ".mpeg": "mpeg", ".mpg": "mpeg",
+    ".m2ts": "mpegts",
+}
+
+
+def chat_poster(url, pid):
+    base, parts = chat_file_location(url, pid)
+    container = VIDEO_CONTAINERS.get(pathlib.Path(parts[-1]).suffix.lower())
+    ffmpeg = shutil.which("ffmpeg")
+    if not ffmpeg or not container:
+        return {}
+    with ExitStack() as stack:
+        file, _ = open_chat_file(base, parts, stack)
+        # Use the validated, seekable descriptor. A forced demuxer avoids file and URL playlists.
+        try:
+            result = subprocess.run([
+                ffmpeg, "-hide_banner", "-loglevel", "error", "-nostdin",
+                "-protocol_whitelist", "file,pipe",
+                *(["-enable_drefs", "0"] if container == "mov" else []),
+                "-threads", "1", "-f", container, "-i", f"/proc/self/fd/{file.fileno()}",
+                "-an", "-sn", "-dn", "-map", "0:v:0", "-frames:v", "1",
+                "-vf", "scale=480:270:force_original_aspect_ratio=decrease",
+                "-threads", "1", "-c:v", "png", "-f", "image2pipe", "pipe:1",
+            ], pass_fds=(file.fileno(),), stdin=subprocess.DEVNULL,
+               stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=6)
+        except subprocess.TimeoutExpired:
+            return {}
+    image = result.stdout
+    if result.returncode or not image or len(image) > 768 * 1024:
+        return {}
+    return {"image": base64.b64encode(image).decode("ascii")}
 
 
 def install(files):
@@ -774,9 +815,15 @@ def main():
     if mode == "completed_turns":
         emit(completed_turns(req["turns"]))
         return
+    if mode == "chat_poster":
+        try:
+            emit(chat_poster(req["url"], req.get("pid")))
+        except OSError:
+            emit({})
+        return
     if mode == "chat_attachment":
         try:
-            chat_attachment(req["url"], req.get("preview") is True)
+            chat_attachment(req["url"], req.get("preview") is True, req.get("pid"))
         except OSError:
             emit(dict(error="This attachment is unavailable on the server."))
         return

@@ -1,8 +1,8 @@
 #[cfg(target_os = "linux")]
-#[path = "inline_audio.rs"]
-mod inline_audio;
+#[path = "inline_media.rs"]
+mod inline_media;
 #[cfg(target_os = "linux")]
-pub(super) use inline_audio::Audio;
+pub(super) use inline_media::MediaPlayer;
 
 use super::{Stream, Value, json};
 use base64::Engine;
@@ -15,38 +15,60 @@ use std::{
     time::{Duration, Instant},
 };
 
-pub(super) fn card(
-    ui: &mut egui::Ui,
-    host: &str,
-    path: &str,
-    directory: Option<&Path>,
-    #[cfg(target_os = "linux")] audio: &mut Audio,
-) {
-    let id = ui.scope_id().with(("artifact-download", path));
-    let preview_id = id.with("text-preview");
-    let extension = path
-        .split(['?', '#'])
+#[derive(Clone)]
+pub(super) struct Source {
+    pub(super) host: String,
+    pub(super) pid: String,
+    pub(super) path: String,
+}
+
+pub(super) fn media_type(extension: &str) -> Option<&'static str> {
+    match extension {
+        "mp4" | "webm" | "m4v" | "mov" | "mkv" | "ogv" | "avi" | "flv" | "mpeg" | "mpg"
+        | "m2ts" => Some("video"),
+        "mp3" | "wav" | "ogg" | "opus" | "m4a" | "aac" | "flac" => Some("audio"),
+        "pdf" => Some("pdf"),
+        _ => None,
+    }
+}
+
+pub(super) fn extension(path: &str) -> Option<String> {
+    path.split(['?', '#'])
         .next()
         .unwrap_or(path)
         .rsplit_once('.')
-        .map(|(_, suffix)| suffix.to_ascii_lowercase());
+        .map(|(_, suffix)| suffix.to_ascii_lowercase())
+}
+
+pub(super) fn card(
+    ui: &mut egui::Ui,
+    source: &Source,
+    directory: Option<&Path>,
+    #[cfg(target_os = "linux")] player: &mut MediaPlayer,
+    #[cfg(target_os = "linux")] connected: bool,
+) {
+    let path = &source.path;
+    let id = ui.scope_id().with(("artifact-download", path));
+    let preview_id = id.with("text-preview");
+    let extension = extension(path);
     let text_file = matches!(
         extension.as_deref(),
         Some("txt" | "md" | "csv" | "tsv" | "json" | "xml" | "yaml" | "yml" | "log")
     );
-    let media = match extension.as_deref() {
-        Some("mp4" | "webm" | "m4v" | "mov" | "mkv" | "ogv") => Some("video"),
-        Some("mp3" | "wav" | "ogg" | "opus" | "m4a" | "aac" | "flac") => Some("audio"),
-        Some("pdf") => Some("pdf"),
-        _ => None,
-    };
+    let media = extension.as_deref().and_then(media_type);
+    #[cfg(target_os = "linux")]
+    if let (Some("video"), Some(directory), Some(extension)) =
+        (media, directory, extension.as_deref())
+    {
+        player.show_video(ui, source, directory, extension, connected);
+    }
     ui.horizontal_wrapped(|ui| {
         ui.label(path.rsplit('/').next().unwrap_or(path));
         if text_file && ui.button("Preview").clicked() {
-            let (ctx, host, path) = (ui.ctx().clone(), host.to_owned(), path.to_owned());
+            let (ctx, source) = (ui.ctx().clone(), source.clone());
             ctx.data_mut(|data| data.insert_temp(preview_id, String::from("Loading preview…")));
             std::thread::spawn(move || {
-                let preview = text_preview(&host, &path).unwrap_or_else(|error| error);
+                let preview = text_preview(&source).unwrap_or_else(|error| error);
                 ctx.data_mut(|data| data.insert_temp(preview_id, preview));
                 ctx.request_repaint();
             });
@@ -56,11 +78,11 @@ pub(super) fn card(
             #[cfg(target_os = "linux")]
             let media = if media == Some("audio") {
                 if let Some(extension) = extension.as_deref() {
-                    audio.show(ui, host, path, directory, extension);
+                    player.show_audio(ui, source, directory, extension);
                 }
                 None
             } else {
-                media
+                media.filter(|kind| *kind != "video")
             };
             if let (Some(kind), Some(extension)) = (media, extension.as_deref())
                 && ui
@@ -70,12 +92,12 @@ pub(super) fn card(
                     )
                     .clicked()
             {
-                let (ctx, host, path) = (ui.ctx().clone(), host.to_owned(), path.to_owned());
+                let (ctx, source) = (ui.ctx().clone(), source.clone());
                 let directory = directory.join("previews");
                 let suffix = format!(".{extension}");
                 ctx.data_mut(|data| data.insert_temp(id, String::from("Opening…")));
                 std::thread::spawn(move || {
-                    let result = prepare_preview(&host, &path, &directory, &suffix, kind)
+                    let result = prepare_preview(&source, &directory, &suffix, kind)
                         .and_then(|preview| show_preview(&ctx, preview));
                     ctx.data_mut(|data| {
                         data.remove::<String>(id);
@@ -96,9 +118,9 @@ pub(super) fn card(
                 ui.ctx()
                     .data_mut(|data| data.insert_temp(id, String::from("Downloading…")));
                 let directory = directory.join("downloads");
-                let (ctx, host, path) = (ui.ctx().clone(), host.to_owned(), path.to_owned());
+                let (ctx, source) = (ui.ctx().clone(), source.clone());
                 std::thread::spawn(move || {
-                    let result = save_file(&ctx, &host, &path, &directory);
+                    let result = save_file(&ctx, &source, &directory);
                     ctx.data_mut(|data| {
                         data.remove::<String>(id);
                         match result {
@@ -139,8 +161,7 @@ struct Preview {
 }
 
 fn prepare_preview(
-    host: &str,
-    path: &str,
+    source: &Source,
     directory: &Path,
     suffix: &str,
     kind: &'static str,
@@ -150,7 +171,7 @@ fn prepare_preview(
         .suffix(suffix)
         .tempfile_in(directory)
         .map_err(|error| error.to_string())?;
-    let (title, _) = transfer(host, path, false, &mut file)?;
+    let (title, _) = transfer(source, false, &mut file)?;
     Ok(Preview {
         file: file.into_temp_path(),
         title,
@@ -276,9 +297,9 @@ fn next_frame(stream: &mut Stream) -> Result<Value, String> {
     Err("Attachment transfer timed out.".into())
 }
 
-fn text_preview(host: &str, path: &str) -> Result<String, String> {
+fn text_preview(source: &Source) -> Result<String, String> {
     let mut bytes = Vec::new();
-    let (_, size) = transfer(host, path, true, &mut bytes)?;
+    let (_, size) = transfer(source, true, &mut bytes)?;
     let mut text = String::from_utf8_lossy(&bytes).into_owned();
     if size > bytes.len() as u64 {
         text.push_str("\n\nPreview truncated. Save the file to read the rest.");
@@ -287,15 +308,14 @@ fn text_preview(host: &str, path: &str) -> Result<String, String> {
 }
 
 fn transfer(
-    host: &str,
-    path: &str,
+    source: &Source,
     preview: bool,
     output: &mut impl Write,
 ) -> Result<(String, u64), String> {
     let invalid = || "Invalid attachment response.".to_owned();
     let mut stream = Stream::open(
-        host,
-        json!({"mode":"chat_attachment","url":path,"preview":preview}),
+        &source.host,
+        json!({"mode":"chat_attachment","url":source.path,"pid":source.pid,"preview":preview}),
     )
     .ok_or_else(|| "Couldn’t connect to the attachment server.".to_owned())?;
     let header = next_frame(&mut stream)?;
@@ -332,11 +352,10 @@ fn transfer(
 #[cfg(target_os = "android")]
 fn save_file(
     ctx: &egui::Context,
-    host: &str,
-    path: &str,
+    source: &Source,
     directory: &Path,
 ) -> Result<Option<String>, String> {
-    let preview = prepare_preview(host, path, directory, "", "save")?;
+    let preview = prepare_preview(source, directory, "", "save")?;
     show_preview(ctx, preview)?;
     Ok(None)
 }
@@ -344,8 +363,7 @@ fn save_file(
 #[cfg(target_os = "linux")]
 fn save_file(
     _ctx: &egui::Context,
-    host: &str,
-    path: &str,
+    source: &Source,
     fallback: &Path,
 ) -> Result<Option<String>, String> {
     let downloads = std::process::Command::new("xdg-user-dir")
@@ -356,15 +374,15 @@ fn save_file(
         .and_then(|output| String::from_utf8(output.stdout).ok())
         .map(|path| PathBuf::from(path.trim()))
         .filter(|path| path.is_absolute());
-    let destination = download(host, path, downloads.as_deref().unwrap_or(fallback))?;
+    let destination = download(source, downloads.as_deref().unwrap_or(fallback))?;
     Ok(Some(format!("Saved to {}", destination.display())))
 }
 
 #[cfg(target_os = "linux")]
-fn download(host: &str, path: &str, directory: &Path) -> Result<PathBuf, String> {
+fn download(source: &Source, directory: &Path) -> Result<PathBuf, String> {
     std::fs::create_dir_all(directory).map_err(|error| error.to_string())?;
     let mut file = tempfile::NamedTempFile::new_in(directory).map_err(|error| error.to_string())?;
-    let (name, _) = transfer(host, path, false, &mut file)?;
+    let (name, _) = transfer(source, false, &mut file)?;
     let destination = directory.join(name);
     file.persist_noclobber(&destination)
         .map_err(|error| error.error.to_string())?;
