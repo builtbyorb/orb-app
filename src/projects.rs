@@ -4695,6 +4695,16 @@ fn responsive_markdown(ui: &mut Ui, markdown: &mut egui_commonmark::CommonMarkCa
                 render_code_block(ui, language, &code);
                 from = span.end;
             }
+            Event::Start(Tag::Table(_)) if nesting == 0 => {
+                render_markdown(ui, markdown, &source[from..span.start], &references);
+                ui.scope(|ui| {
+                    // The table scrolls horizontally, so let cells keep their text width.
+                    ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
+                    render_markdown(ui, markdown, &source[span.clone()], &references);
+                });
+                events.by_ref().any(|(event, _)| matches!(event, Event::End(TagEnd::Table)));
+                from = span.end;
+            }
             Event::Start(_) => nesting += 1,
             Event::End(_) => nesting = nesting.saturating_sub(1),
             _ => {}
@@ -5321,10 +5331,10 @@ fn chat_markdown_renders_table_columns_and_scrolls_on_a_narrow_screen() {
     let mut cache = egui_commonmark::CommonMarkCache::default();
     let text = concat!(
         "Before the table.\n\n",
-        "| Provider | Monthly | Upfront | Renewal | Notes |\n",
-        "| --- | ---: | ---: | ---: | --- |\n",
-        "| Hostinger | 409 | 9816 | 679 | Longer description here |\n",
-        "| Contabo | 695 | 849 | 695 | Another long description |\n\n",
+        "| Related ticket | Status | What it covers |\n",
+        "| --- | --- | --- |\n",
+        "| [Quizzes, exams, and assignments](https://example.com/ticket) | Completed | Classroom quizzes and assessments |\n",
+        "| Grading system | In review | Grading configuration |\n\n",
         "After the table.",
     );
     let mut message = Message {
@@ -5332,7 +5342,7 @@ fn chat_markdown_renders_table_columns_and_scrolls_on_a_narrow_screen() {
         text: text.into(),
         ..Default::default()
     };
-    let screen = Rect::from_min_size(egui::Pos2::ZERO, vec2(250.0, 480.0));
+    let screen = Rect::from_min_size(egui::Pos2::ZERO, vec2(330.0, 480.0));
     let mut frame = |events| {
         ctx.run_ui(
             RawInput {
@@ -5341,6 +5351,7 @@ fn chat_markdown_renders_table_columns_and_scrolls_on_a_narrow_screen() {
                 ..Default::default()
             },
             |ui| {
+                ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Wrap);
                 egui::ScrollArea::vertical()
                     .scroll_source(egui::scroll_area::ScrollSource::ALL)
                     .show(ui, |ui| message_row(ui, &mut message, &mut cache));
@@ -5361,17 +5372,20 @@ fn chat_markdown_renders_table_columns_and_scrolls_on_a_narrow_screen() {
     let first = frame(vec![]);
     let locate = |output: &egui::FullOutput, value| {
         output.shapes.iter().find_map(|item| match &item.shape {
-            Shape::Text(text) if text.galley.text() == value => Some((text.pos, item.clip_rect)),
+            Shape::Text(text) if text.galley.text() == value => Some((text.pos, item.clip_rect, text.galley.rows.len())),
             _ => None,
         })
     };
-    let (provider, clip) = locate(&first, "Provider").expect("table header");
-    let (monthly, _) = locate(&first, "Monthly").expect("second column");
-    assert!((monthly.y - provider.y).abs() < 3.0 && monthly.x > provider.x);
+    let (ticket, clip, heading_lines) = locate(&first, "Related ticket").expect("table header");
+    let (status, _, _) = locate(&first, "Status").expect("second column");
+    let (_, _, completed_lines) = locate(&first, "Completed").expect("status cell");
+    assert_eq!(heading_lines, 1);
+    assert_eq!(completed_lines, 1);
+    assert!((status.y - ticket.y).abs() < 3.0 && status.x > ticket.x);
     assert!(clip.right() <= screen.right());
     assert!(locate(&first, "After the table.").is_some());
 
-    let middle = pos2(clip.center().x, provider.y + 14.0);
+    let middle = pos2(clip.center().x, ticket.y + 14.0);
     frame(vec![
         touch(TouchPhase::Start, middle),
         Event::PointerMoved(middle),
@@ -5387,6 +5401,6 @@ fn chat_markdown_renders_table_columns_and_scrolls_on_a_narrow_screen() {
     let end = end - vec2(12.0, 0.0);
     frame(vec![touch(TouchPhase::Move, end), Event::PointerMoved(end)]);
     let scrolled = frame(vec![]);
-    let (scrolled_monthly, _) = locate(&scrolled, "Monthly").expect("visible scrolled column");
-    assert!(scrolled_monthly.x < monthly.x);
+    let (scrolled_status, _, _) = locate(&scrolled, "Status").expect("visible scrolled column");
+    assert!(scrolled_status.x < status.x);
 }
