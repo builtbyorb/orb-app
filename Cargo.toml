@@ -1,6 +1,6 @@
 [package]
 name = "orb-app"
-version = "0.1.56"
+version = "0.1.57"
 edition = "2024"
 license = "MIT"
 repository = "https://github.com/builtbyorb/orb-app"
@@ -39,3 +39,7 @@ eframe = { version = "0.38.1", default-features = false, features = ["clipboard"
 
 [profile.release]
 strip = "symbols"
+
+[patch.crates-io]
+# Remove once Winit handles Android NativeActivity destruction and recreation.
+winit = { path = "vendor/winit" }

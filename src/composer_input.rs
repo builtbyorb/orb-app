@@ -14,6 +14,12 @@ pub fn install(ctx: &Context) {
     }
 }
 
+pub fn uninstall() {
+    if let Ok(mut current) = REPAINT.lock() {
+        *current = None;
+    }
+}
+
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_io_github_builtbyorb_orb_OrbActivity_composerChanged(
     _: jni::sys::JNIEnv,

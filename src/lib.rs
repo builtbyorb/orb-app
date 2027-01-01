@@ -1524,7 +1524,9 @@ fn android_main(activity: OrbPlatform) {
         android_app: Some(activity.clone()),
         ..Default::default()
     };
-    run(activity, options).expect("Orb startup failed");
+    let result = run(activity, options);
+    composer_input::uninstall();
+    result.expect("Orb startup failed");
 }
 
 fn run(activity: OrbPlatform, options: eframe::NativeOptions) -> eframe::Result {
