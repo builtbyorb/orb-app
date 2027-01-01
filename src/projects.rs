@@ -4661,7 +4661,7 @@ fn message_row(ui: &mut Ui, row: &mut Message, markdown: &mut egui_commonmark::C
     ui.add_space(4.0);
 }
 
-// Render each table row as a compact group of labeled values on narrow screens.
+// Keep Markdown blocks intact, with selectable syntax-highlighted fenced code.
 fn responsive_markdown(ui: &mut Ui, markdown: &mut egui_commonmark::CommonMarkCache, source: &str) {
     use pulldown_cmark::{Event, Options, Parser, Tag, TagEnd};
 
@@ -4694,45 +4694,11 @@ fn responsive_markdown(ui: &mut Ui, markdown: &mut egui_commonmark::CommonMarkCa
                 }
                 render_code_block(ui, language, &code);
                 from = span.end;
-                continue;
             }
-            Event::Start(Tag::Table(_)) => {}
-            Event::Start(_) => {
-                nesting += 1;
-                continue;
-            }
-            Event::End(_) => {
-                nesting = nesting.saturating_sub(1);
-                continue;
-            }
-            _ => continue,
+            Event::Start(_) => nesting += 1,
+            Event::End(_) => nesting = nesting.saturating_sub(1),
+            _ => {}
         }
-        render_markdown(ui, markdown, &source[from..span.start], &references);
-        let mut headings = Vec::new();
-        let mut cells = Vec::new();
-        for (event, range) in events.by_ref() {
-            match event {
-                Event::Start(Tag::TableCell) => cells.push(source[range].trim()),
-                Event::End(TagEnd::TableHead) => headings = std::mem::take(&mut cells),
-                Event::End(TagEnd::TableRow) => {
-                    ui.separator();
-                    for (column, value) in cells.drain(..).enumerate() {
-                        if value.is_empty() {
-                            continue;
-                        }
-                        if let Some(heading) =
-                            headings.get(column).filter(|heading| !heading.is_empty())
-                        {
-                            ui.add(egui::Label::new(RichText::new(*heading).weak().small()).wrap());
-                        }
-                        render_markdown(ui, markdown, value, &references);
-                    }
-                }
-                Event::End(TagEnd::Table) => break,
-                _ => {}
-            }
-        }
-        from = span.end;
     }
     render_markdown(
         ui,
@@ -4922,7 +4888,9 @@ fn render_markdown(
                 with_refs = format!("{source}\n\n{}", references.join("\n"));
                 &with_refs
             };
-            egui_commonmark::CommonMarkViewer::new().show(ui, markdown, source);
+            egui_commonmark::CommonMarkViewer::new()
+                .table_column_spacing(16.0)
+                .show(ui, markdown, source);
         });
     }
 }
@@ -5342,4 +5310,83 @@ fn ranks_recent_projects_before_alphabetical_untouched_projects() {
         catalog.items.iter().map(|project| project.name.as_str()).collect::<Vec<_>>(),
         ["Middle", "Recent", "Alpha", "Zebra"]
     );
+}
+
+#[cfg(test)]
+#[test]
+fn chat_markdown_renders_table_columns_and_scrolls_on_a_narrow_screen() {
+    use egui::{Event, RawInput, Shape, TouchDeviceId, TouchId, TouchPhase};
+
+    let ctx = egui::Context::default();
+    let mut cache = egui_commonmark::CommonMarkCache::default();
+    let text = concat!(
+        "Before the table.\n\n",
+        "| Provider | Monthly | Upfront | Renewal | Notes |\n",
+        "| --- | ---: | ---: | ---: | --- |\n",
+        "| Hostinger | 409 | 9816 | 679 | Longer description here |\n",
+        "| Contabo | 695 | 849 | 695 | Another long description |\n\n",
+        "After the table.",
+    );
+    let mut message = Message {
+        role: "assistant".into(),
+        text: text.into(),
+        ..Default::default()
+    };
+    let screen = Rect::from_min_size(egui::Pos2::ZERO, vec2(250.0, 480.0));
+    let mut frame = |events| {
+        ctx.run_ui(
+            RawInput {
+                screen_rect: Some(screen),
+                events,
+                ..Default::default()
+            },
+            |ui| {
+                egui::ScrollArea::vertical()
+                    .scroll_source(egui::scroll_area::ScrollSource::ALL)
+                    .show(ui, |ui| message_row(ui, &mut message, &mut cache));
+            },
+        )
+    };
+    let touch = |phase, pos| Event::Touch {
+        device_id: TouchDeviceId(1),
+        id: TouchId(1),
+        phase,
+        pos,
+        force: None,
+    };
+    frame(vec![
+        touch(TouchPhase::Start, screen.min),
+        touch(TouchPhase::End, screen.min),
+    ]);
+    let first = frame(vec![]);
+    let locate = |output: &egui::FullOutput, value| {
+        output.shapes.iter().find_map(|item| match &item.shape {
+            Shape::Text(text) if text.galley.text() == value => Some((text.pos, item.clip_rect)),
+            _ => None,
+        })
+    };
+    let (provider, clip) = locate(&first, "Provider").expect("table header");
+    let (monthly, _) = locate(&first, "Monthly").expect("second column");
+    assert!((monthly.y - provider.y).abs() < 3.0 && monthly.x > provider.x);
+    assert!(clip.right() <= screen.right());
+    assert!(locate(&first, "After the table.").is_some());
+
+    let middle = pos2(clip.center().x, provider.y + 14.0);
+    frame(vec![
+        touch(TouchPhase::Start, middle),
+        Event::PointerMoved(middle),
+        Event::PointerButton {
+            pos: middle,
+            button: egui::PointerButton::Primary,
+            pressed: true,
+            modifiers: egui::Modifiers::NONE,
+        },
+    ]);
+    let end = middle - vec2(45.0, 0.0);
+    frame(vec![touch(TouchPhase::Move, end), Event::PointerMoved(end)]);
+    let end = end - vec2(12.0, 0.0);
+    frame(vec![touch(TouchPhase::Move, end), Event::PointerMoved(end)]);
+    let scrolled = frame(vec![]);
+    let (scrolled_monthly, _) = locate(&scrolled, "Monthly").expect("visible scrolled column");
+    assert!(scrolled_monthly.x < monthly.x);
 }

@@ -51,9 +51,60 @@ const SIDEBAR_ACCENT: Color32 = Color32::from_rgb(255, 193, 142);
 const SIDEBAR_TEXT: Color32 = Color32::from_rgb(231, 228, 232);
 const SIDEBAR_MUTED: Color32 = Color32::from_rgb(160, 156, 167);
 
+fn install_unicode_fallbacks(ctx: &egui::Context) {
+    use egui::FontFamily::{Monospace, Proportional};
+
+    add_fallback_font(
+        ctx,
+        "Noto Sans",
+        egui::FontData::from_static(include_bytes!("fonts/NotoSans-Regular.ttf")),
+        [Proportional],
+    );
+    add_fallback_font(
+        ctx,
+        "Noto Sans Mono",
+        egui::FontData::from_static(include_bytes!("fonts/NotoSansMono-Regular.ttf")),
+        [Monospace],
+    );
+    add_fallback_font(
+        ctx,
+        "Noto Sans Thai",
+        egui::FontData::from_static(include_bytes!("fonts/NotoSansThai-Regular.ttf")),
+        [Proportional, Monospace],
+    );
+    add_fallback_font(
+        ctx,
+        "Noto Sans Symbols",
+        egui::FontData::from_static(include_bytes!("fonts/NotoSansSymbols-Regular.ttf")),
+        [Proportional, Monospace],
+    );
+}
+
+fn add_fallback_font(
+    ctx: &egui::Context,
+    name: &str,
+    data: egui::FontData,
+    families: impl IntoIterator<Item = egui::FontFamily>,
+) {
+    use egui::epaint::text::{FontInsert, FontPriority, InsertFontFamily};
+
+    ctx.add_font(FontInsert::new(
+        name,
+        data,
+        families
+            .into_iter()
+            .map(|family| InsertFontFamily {
+                family,
+                priority: FontPriority::Lowest,
+            })
+            .collect(),
+    ));
+}
+
 #[cfg(target_os = "android")]
 fn install_android_fonts(ctx: &egui::Context) {
-    use egui::epaint::text::{FontInsert, FontPriority, InsertFontFamily};
+    use egui::FontFamily::{Monospace, Proportional};
+
     for name in [
         "NotoColorEmoji.ttf",
         "NotoColorEmojiFlags.ttf",
@@ -61,17 +112,12 @@ fn install_android_fonts(ctx: &egui::Context) {
         "NotoSansSymbols-Regular-Subsetted2.ttf",
     ] {
         if let Ok(bytes) = fs::read(Path::new("/system/fonts").join(name)) {
-            ctx.add_font(FontInsert::new(
+            add_fallback_font(
+                ctx,
                 name,
                 egui::FontData::from_owned(bytes),
-                [egui::FontFamily::Proportional, egui::FontFamily::Monospace]
-                    .into_iter()
-                    .map(|family| InsertFontFamily {
-                        family,
-                        priority: FontPriority::Lowest,
-                    })
-                    .collect(),
-            ));
+                [Proportional, Monospace],
+            );
         }
     }
 }
@@ -1589,6 +1635,7 @@ fn run(activity: OrbPlatform, options: eframe::NativeOptions) -> eframe::Result 
                 composer_input::install(&context.egui_ctx);
                 install_android_fonts(&context.egui_ctx);
             }
+            install_unicode_fallbacks(&context.egui_ctx);
             install_copy_icon(&context.egui_ctx);
             let root = activity.internal_data_path();
             #[cfg(target_os = "android")]
@@ -1640,4 +1687,20 @@ fn run(activity: OrbPlatform, options: eframe::NativeOptions) -> eframe::Result 
             }))
         }),
     )
+}
+
+#[cfg(test)]
+#[test]
+fn unicode_fallbacks_render_currencies_and_symbols_in_both_font_families() {
+    let ctx = egui::Context::default();
+    install_unicode_fallbacks(&ctx);
+    let _ = ctx.run_ui(egui::RawInput::default(), |ui| {
+        ui.fonts_mut(|fonts| {
+            for font in [egui::FontId::proportional(14.0), egui::FontId::monospace(14.0)] {
+                for character in "₱₫฿₹₽₺₩₪₴₦₿€¥£ñΩЖ⌀".chars() {
+                    assert!(fonts.has_glyph(&font, character), "missing {character}");
+                }
+            }
+        });
+    });
 }
