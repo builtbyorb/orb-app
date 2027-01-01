@@ -2,7 +2,7 @@ use eframe::egui::{
     self, Align, Align2, Button, Color32, Context, Key, Layout, Rect, RichText, Sense, Stroke,
     TextureHandle, TextureOptions, Ui, UiBuilder, Vec2, pos2, vec2,
 };
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
     collections::BTreeSet,
@@ -39,6 +39,8 @@ pub(super) struct Inventory {
     pub state: String,
     pub message: String,
     pub items: Vec<Desktop>,
+    supports_resources: bool,
+    result: Option<Value>,
 }
 
 pub(super) fn request(host: &str, message: &Value) -> bool {
@@ -74,12 +76,238 @@ impl DesktopFilter {
     }
 }
 
-#[derive(Default)]
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Serialize)]
+struct Limits {
+    cpu: f64,
+    ram: u64,
+    pids: u32,
+    fps: u32,
+    threaded: bool,
+}
+
+const PRESETS: [(&str, Limits); 3] = [
+    (
+        "Lightweight",
+        Limits {
+            cpu: 1.0,
+            ram: 1024,
+            pids: 512,
+            fps: 15,
+            threaded: false,
+        },
+    ),
+    (
+        "Balanced",
+        Limits {
+            cpu: 2.0,
+            ram: 2048,
+            pids: 1024,
+            fps: 24,
+            threaded: false,
+        },
+    ),
+    (
+        "Development",
+        Limits {
+            cpu: 4.0,
+            ram: 4096,
+            pids: 2048,
+            fps: 30,
+            threaded: true,
+        },
+    ),
+];
+
+impl Limits {
+    fn show(&mut self, ui: &mut Ui, maximum: Option<Self>) {
+        let options = PRESETS
+            .into_iter()
+            .chain(maximum.map(|limits| ("Max", limits)));
+        let selected = options
+            .clone()
+            .find(|(_, limits)| *limits == *self)
+            .map_or("Custom", |(label, _)| label);
+        egui::ComboBox::from_id_salt("desktop-resource-preset")
+            .selected_text(selected)
+            .width(ui.available_width())
+            .show_ui(ui, |ui| {
+                for (label, limits) in options {
+                    ui.selectable_value(self, limits, label);
+                }
+            });
+        if selected == "Max" {
+            ui.weak("Allows use of all host CPU and RAM.");
+        }
+        egui::Grid::new("desktop-resource-fields")
+            .num_columns(2)
+            .show(ui, |ui| {
+                ui.label("CPU cores");
+                ui.add(
+                    egui::DragValue::new(&mut self.cpu)
+                        .range(0.25..=1024.0)
+                        .speed(0.25)
+                        .fixed_decimals(2)
+                        .clamp_existing_to_range(false)
+                        .custom_formatter(|value, _| {
+                            if value == 0.0 {
+                                "Unlimited".into()
+                            } else {
+                                format!("{value:.2}")
+                            }
+                        }),
+                );
+                ui.end_row();
+                ui.label("RAM · MiB");
+                ui.add(
+                    egui::DragValue::new(&mut self.ram)
+                        .range(512..=1_048_576)
+                        .clamp_existing_to_range(false)
+                        .custom_formatter(|value, _| {
+                            if value == 0.0 {
+                                "Unlimited".into()
+                            } else {
+                                format!("{value:.0}")
+                            }
+                        }),
+                );
+                ui.end_row();
+                ui.label("Tasks / threads");
+                ui.add(
+                    egui::DragValue::new(&mut self.pids)
+                        .range(256..=65_536)
+                        .clamp_existing_to_range(false)
+                        .custom_formatter(|value, _| {
+                            if value == 0.0 {
+                                "Unlimited".into()
+                            } else {
+                                format!("{value:.0}")
+                            }
+                        }),
+                );
+                ui.end_row();
+                ui.label("FPS cap");
+                ui.add(
+                    egui::DragValue::new(&mut self.fps)
+                        .range(8..=120)
+                        .clamp_existing_to_range(false),
+                );
+                ui.end_row();
+                ui.label("Encoder threads");
+                egui::ComboBox::from_id_salt("desktop-resource-encoder")
+                    .selected_text(if self.threaded { "Auto" } else { "1 thread" })
+                    .show_ui(ui, |ui| {
+                        ui.selectable_value(&mut self.threaded, false, "1 thread");
+                        ui.selectable_value(&mut self.threaded, true, "Auto");
+                    });
+                ui.end_row();
+            });
+    }
+}
+
+#[derive(Deserialize)]
+struct ResourceOptions {
+    limits: Option<Limits>,
+    maximum: Option<Limits>,
+}
+
+#[derive(Clone, Copy)]
+enum FormOperation {
+    Loading,
+    Saving,
+    Restarting,
+}
+
 struct DesktopForm {
     host: String,
     name: String,
-    pending: bool,
+    edit: Option<String>,
+    limits: Limits,
+    original: Option<Limits>,
+    maximum: Option<Limits>,
+    pending: Option<FormOperation>,
+    restart_required: bool,
     error: Option<String>,
+}
+
+impl DesktopForm {
+    fn new(host: String) -> Self {
+        Self {
+            host,
+            name: String::new(),
+            edit: None,
+            limits: PRESETS[1].1,
+            original: None,
+            maximum: None,
+            pending: None,
+            restart_required: false,
+            error: None,
+        }
+    }
+
+    fn load_resources(&mut self) {
+        self.maximum = None;
+        self.original = None;
+        let mut query = json!({"op":"resources"});
+        if let Some(id) = &self.edit {
+            query["id"] = json!(id);
+        }
+        self.submit(FormOperation::Loading, query);
+    }
+
+    fn submit(&mut self, operation: FormOperation, query: Value) {
+        self.error = None;
+        if request(&self.host, &query) {
+            self.pending = Some(operation);
+        } else {
+            self.error = Some("Couldn’t reach Orb Desktop. Check SSH and try again.".into());
+        }
+    }
+
+    fn poll(&mut self, status: Option<&Inventory>) -> bool {
+        let Some(operation) = self.pending else {
+            return false;
+        };
+        match status.map(|status| status.state.as_str()) {
+            Some("working") => return false,
+            Some("ready") => {
+                let response = status.and_then(|status| status.result.clone());
+                match operation {
+                    FormOperation::Loading => {
+                        if let Some(options) = response
+                            .and_then(|value| serde_json::from_value::<ResourceOptions>(value).ok())
+                        {
+                            self.maximum = options.maximum;
+                            self.original = options.limits;
+                            if let Some(limits) = self.original {
+                                self.limits = limits;
+                            } else if self.edit.is_some() {
+                                self.error =
+                                    Some("The desktop did not report its resource limits.".into());
+                            }
+                        } else {
+                            self.error =
+                                Some("Orb Desktop did not return its resource options.".into());
+                        }
+                    }
+                    FormOperation::Saving => {
+                        self.restart_required = response.as_ref().is_some_and(|result| {
+                            result["restart_required"].as_bool() == Some(true)
+                        });
+                        if !self.restart_required {
+                            return true;
+                        }
+                    }
+                    FormOperation::Restarting => return true,
+                }
+            }
+            Some("error") => self.error = status.map(|status| status.message.clone()),
+            _ => {
+                self.error = Some("SSH disconnected before Orb could confirm the operation.".into())
+            }
+        }
+        self.pending = None;
+        false
+    }
 }
 
 #[derive(Default)]
@@ -162,13 +390,14 @@ impl Desktops {
                 .line_segment([center - axis, center + axis], Stroke::new(1.5, color));
         }
         if add_button.clicked()
-            && let Some((host, _, _)) = default_host
+            && let Some((host, _, status)) = default_host
         {
             ui.memory_mut(|memory| memory.surrender_focus(search_id()));
-            self.form = Some(DesktopForm {
-                host: (*host).clone(),
-                ..Default::default()
-            });
+            let mut form = DesktopForm::new((*host).clone());
+            if status.supports_resources {
+                form.load_resources();
+            }
+            self.form = Some(form);
         }
         ui.add_space(5.0);
         let mut scroll = egui::ScrollArea::vertical()
@@ -225,7 +454,18 @@ impl Desktops {
                     }
                     for desktop in items {
                         let running = desktop.state == "running";
-                        if desktop_card(ui, ui.available_width(), host, desktop, running, !busy) {
+                        let action =
+                            desktop_card(ui, ui.available_width(), host, desktop, running, !busy);
+                        if action == Some(DesktopAction::EditLimits) {
+                            ui.memory_mut(|memory| memory.surrender_focus(search_id()));
+                            let mut form = DesktopForm::new((*host).clone());
+                            form.name.clone_from(&desktop.name);
+                            form.edit = Some(desktop.id.clone());
+                            if status.supports_resources {
+                                form.load_resources();
+                            }
+                            self.form = Some(form);
+                        } else if action == Some(DesktopAction::Open) {
                             if running {
                                 match Viewer::open(host, name, desktop, ui.ctx()) {
                                     Some(viewer) => {
@@ -254,7 +494,7 @@ impl Desktops {
             }
         });
         if let Some(form) = &mut self.form
-            && create_desktop_modal(ui, safe, form, &inventory)
+            && desktop_modal(ui, safe, form, &inventory)
         {
             self.form = None;
         }
@@ -308,104 +548,133 @@ fn desktop_icon_button(ui: &mut Ui, rect: Rect, label: &str, enabled: bool) -> e
     response.on_hover_text(label)
 }
 
-fn create_desktop_modal(
+fn desktop_modal(
     ui: &Ui,
     safe: Rect,
     form: &mut DesktopForm,
     hosts: &[(&String, &String, Inventory)],
 ) -> bool {
     let current = hosts.iter().find(|(id, _, _)| *id == &form.host);
-    if form.pending {
-        match current.map(|(_, _, status)| status.state.as_str()) {
-            Some("ready") => return true,
-            Some("error") => {
-                form.pending = false;
-                form.error = current.map(|(_, _, status)| status.message.clone());
-            }
-            Some("working") => {}
-            _ => {
-                form.pending = false;
-                form.error = Some("SSH disconnected before Orb could confirm creation.".into());
-            }
-        }
+    if form.poll(current.map(|(_, _, status)| status)) {
+        return true;
     }
-
     let ctx = ui.ctx();
-    let id = egui::Id::unique("create-desktop-modal");
-    let width = (safe.width() - 56.0).clamp(140.0, 340.0);
+    let id = egui::Id::unique("desktop-resource-modal");
+    let width = (safe.width() - 42.0).clamp(140.0, 370.0);
+    let mut close = false;
     let modal = egui::Modal::new(id)
         .area(egui::Modal::default_area(id).anchor(Align2::CENTER_CENTER, safe.center() - ctx.content_rect().center()))
         .frame(crate::projects::square_popup_frame(ui).inner_margin(13))
         .show(ctx, |ui| {
             ui.set_width(width);
-            ui.heading(RichText::new("New desktop").color(ui.visuals().strong_text_color()));
+            ui.heading(if form.edit.is_some() { "Edit resource limits" } else { "New desktop" });
             ui.separator();
-            ui.weak("Server");
-            let label = current.map_or("Choose a server", |(_, name, _)| name.as_str());
-            let button = ui.add_enabled(!form.pending && !hosts.is_empty(), Button::new(label)
-                .corner_radius(0).right_text("⌄").min_size(vec2(width, 34.0)).truncate());
-            egui::Popup::menu(&button).width(width).frame(crate::projects::square_popup_frame(ui)).show(|ui| {
-                egui::ScrollArea::vertical().max_height(132.0).show(ui, |ui| {
-                    for (id, name, status) in hosts {
-                        if ui.add_enabled(status.state == "ready",
-                            Button::new(name.as_str()).selected(form.host == **id).corner_radius(0)).clicked()
-                        {
-                            form.host.clone_from(id);
-                            form.error = None;
-                            ui.close();
-                        }
-                    }
-                });
+            egui::ScrollArea::vertical().max_height((safe.height() - 170.0).max(100.0))
+                .auto_shrink([false, true]).show(ui, |ui| {
+                if form.edit.is_some() {
+                    ui.label(&form.name);
+                    if let Some((_, label, _)) = current { ui.weak(label.as_str()); }
+                } else {
+                    ui.weak("Server");
+                    let label = current.map_or("Choose a server", |(_, name, _)| name.as_str());
+                    let button = ui.add_enabled(form.pending.is_none() && !hosts.is_empty(),
+                        Button::new(label).corner_radius(0).right_text("⌄").min_size(vec2(width, 34.0)).truncate());
+                    egui::Popup::menu(&button).width(width).frame(crate::projects::square_popup_frame(ui)).show(|ui| {
+                        egui::ScrollArea::vertical().max_height(132.0).show(ui, |ui| {
+                            for (host, name, status) in hosts {
+                                if ui.add_enabled(status.state == "ready",
+                                    Button::new(name.as_str()).selected(form.host == **host).corner_radius(0)).clicked()
+                                {
+                                    form.host.clone_from(host);
+                                    form.error = None;
+                                    form.maximum = None;
+                                    if status.supports_resources {
+                                        form.load_resources();
+                                    }
+                                    ui.close();
+                                }
+                            }
+                        });
+                    });
+                    ui.weak("Desktop name");
+                    ui.add_enabled(form.pending.is_none(), egui::TextEdit::singleline(&mut form.name)
+                        .hint_text("e.g. Studio").desired_width(ui.available_width()));
+                }
+                let status = hosts.iter().find(|(id, _, _)| *id == &form.host).map(|(_, _, status)| status);
+                let supports = status.is_some_and(|status| status.supports_resources);
+                if supports && (form.edit.is_none() || form.original.is_some()) {
+                    ui.separator();
+                    ui.weak("Resource limits");
+                    ui.add_enabled_ui(form.pending.is_none() && !form.restart_required, |ui| {
+                        form.limits.show(ui, form.maximum);
+                    });
+                } else if status.is_some() && !supports {
+                    ui.weak("Update Orb Desktop on this server to manage resource limits.");
+                } else if form.edit.is_some() && form.original.is_none() && form.pending.is_none()
+                    && ui.button("Retry loading limits").clicked()
+                {
+                    form.load_resources();
+                }
+                if let Some(error) = &form.error {
+                    ui.colored_label(ACCENT, error);
+                }
+                if form.pending.is_some() {
+                    ui.weak(status.map_or("Contacting Orb Desktop…", |status| status.message.as_str()));
+                }
+                if form.restart_required {
+                    ui.label("Limits saved. Restart this desktop to apply the FPS or encoder changes.");
+                }
             });
-            ui.weak("Desktop name");
-            if egui::Frame::new()
-                .fill(Color32::from_rgb(25, 25, 28))
-                .stroke(Stroke::new(1.0, Color32::from_gray(69)))
-                .inner_margin(7)
-                .show(ui, |ui| ui.add_enabled(!form.pending, egui::TextEdit::singleline(&mut form.name)
-                    .frame(egui::Frame::NONE).hint_text("e.g. Studio").desired_width(ui.available_width())))
-                .inner.changed()
-            {
-                form.error = None;
-            }
+            let status = hosts.iter().find(|(id, _, _)| *id == &form.host).map(|(_, _, status)| status);
+            let ready = status.is_some_and(|status| status.state == "ready" || status.state == "error" && form.error.is_some());
             let name = form.name.trim();
             let valid = (1..=48).contains(&name.len())
                 && name.as_bytes()[0].is_ascii_alphanumeric()
                 && name.bytes().all(|byte| byte.is_ascii_alphanumeric() || b"._ -".contains(&byte));
-            let duplicate = current.is_some_and(|(_, _, status)| status.items.iter().any(|desktop| desktop.name == name));
-            let validation = if duplicate {
-                Some("A desktop with that name already exists on this server.")
-            } else if !valid && !form.name.is_empty() {
-                Some("Use 1–48 letters, numbers, spaces, dots, dashes, or underscores. Start with a letter or number.")
-            } else {
-                None
-            };
-            if form.pending {
-                if let Some((_, _, status)) = current {
-                    ui.weak(&status.message);
+            let duplicate = status.is_some_and(|status| status.items.iter().any(|desktop| desktop.name == name));
+            if form.edit.is_none() {
+                if duplicate {
+                    ui.colored_label(ACCENT, "A desktop with that name already exists on this server.");
+                } else if !valid && !name.is_empty() {
+                    ui.colored_label(ACCENT, "Use 1–48 letters, numbers, spaces, dots, dashes, or underscores. Start with a letter or number.");
                 }
-            } else if let Some(error) = form.error.as_deref().or(validation) {
-                ui.colored_label(ACCENT, error);
             }
-            let ready = current.is_some_and(|(_, _, status)| status.state == "ready" || (status.state == "error" && form.error.is_some()));
             ui.separator();
             ui.allocate_ui_with_layout(vec2(width, 32.0), Layout::right_to_left(Align::Center), |ui| {
-                if ui.add_enabled(!form.pending && ready && valid && !duplicate,
-                    Button::new(RichText::new("Create").color(Color32::from_rgb(37, 26, 21)))
-                        .corner_radius(0).fill(ACCENT).min_size(vec2(72.0, 32.0))).clicked()
-                {
-                    form.pending = request(&form.host, &json!({"op":"create","name":name}));
-                    form.error = (!form.pending).then(|| "Couldn’t start creation over SSH. Try again.".into());
+                let enabled = form.pending.is_none() && ready;
+                if form.restart_required {
+                    if ui.add_enabled(enabled, Button::new("Restart desktop")).clicked() {
+                        form.submit(FormOperation::Restarting, json!({"op":"restart","id":form.edit}));
+                    }
+                } else if let Some(edit) = &form.edit {
+                    if ui.add_enabled(enabled && form.original.is_some_and(|old| old != form.limits),
+                                      Button::new("Save limits")).clicked() {
+                        form.submit(FormOperation::Saving, json!({"op":"configure","id":edit,"original":form.original,"limits":form.limits}));
+                    }
+                } else if ui.add_enabled(enabled && valid && !duplicate,
+                           Button::new("Create").fill(ACCENT)).clicked() {
+                    let mut query = json!({"op":"create","name":form.name.trim()});
+                    if status.is_some_and(|status| status.supports_resources) {
+                        query["limits"] = json!(form.limits);
+                    }
+                    form.submit(FormOperation::Saving, query);
                 }
-                ui.add(Button::new(if form.pending { "Hide" } else { "Cancel" })
-                    .corner_radius(0).min_size(vec2(62.0, 32.0))).clicked()
-            }).inner
+                let cancel = if form.restart_required { "Later" } else if form.pending.is_some() { "Hide" } else { "Cancel" };
+                if ui.button(cancel).clicked() { close = true; }
+            });
         });
-    let back = ctx.input_mut(|input| input.consume_key(egui::Modifiers::NONE, Key::BrowserBack));
+    let back =
+        ctx.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::BrowserBack));
     if back && modal.any_popup_open {
         egui::Popup::close_all(ctx);
     }
-    modal.inner || modal.should_close() || (back && !modal.any_popup_open)
+    close || modal.should_close() || (back && !modal.any_popup_open)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DesktopAction {
+    Open,
+    EditLimits,
 }
 
 fn desktop_card(
@@ -415,7 +684,7 @@ fn desktop_card(
     desktop: &Desktop,
     running: bool,
     enabled: bool,
-) -> bool {
+) -> Option<DesktopAction> {
     let (card, _) = ui.allocate_exact_size(vec2(width, 60.0), Sense::hover());
     ui.painter().rect(
         card,
@@ -431,9 +700,10 @@ fn desktop_card(
         ui.visuals().weak_text_color(),
     );
     let button = Rect::from_center_size(row.right_center() - vec2(34.0, 0.0), vec2(68.0, 38.0));
+    let options = Rect::from_min_size(button.left_top() - vec2(38.0, 0.0), vec2(32.0, 38.0));
     let label_area = Rect::from_min_max(
         row.min + vec2(31.0, 0.0),
-        pos2(button.left() - 10.0, row.bottom()),
+        pos2(options.left() - 10.0, row.bottom()),
     );
     let mut labels = ui.new_child(
         UiBuilder::new()
@@ -466,12 +736,34 @@ fn desktop_card(
         button_ui.disabled()
     });
     let label = if running { "Open" } else { "Start" };
-    button_ui
+    let open = button_ui
         .place(
             button,
             Button::new(RichText::new(label).color(ACCENT)).corner_radius(0),
         )
-        .clicked()
+        .clicked();
+    let options = desktop_icon_button(ui, options, "Desktop options", enabled);
+    for x in [-5.0, 0.0, 5.0] {
+        ui.painter()
+            .circle_filled(options.rect.center() + vec2(x, 0.0), 1.1, ACCENT);
+    }
+    let edit = egui::Popup::menu(&options)
+        .frame(crate::projects::square_popup_frame(ui))
+        .show(|ui| {
+            let clicked = ui.button("Edit resource limits").clicked();
+            if clicked {
+                ui.close();
+            }
+            clicked
+        })
+        .is_some_and(|popup| popup.inner);
+    if edit {
+        Some(DesktopAction::EditLimits)
+    } else if open {
+        Some(DesktopAction::Open)
+    } else {
+        None
+    }
 }
 
 pub(super) fn paint_monitor(ui: &Ui, center: egui::Pos2, color: Color32) {

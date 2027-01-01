@@ -19,15 +19,18 @@ import (
 )
 
 type desktopListStatus struct {
-	State   string          `json:"state"`
-	Message string          `json:"message,omitempty"`
-	Items   json.RawMessage `json:"items,omitempty"`
+	State     string          `json:"state"`
+	Message   string          `json:"message,omitempty"`
+	Items     json.RawMessage `json:"items,omitempty"`
+	Resources bool            `json:"supports_resources"`
+	Result    json.RawMessage `json:"result,omitempty"`
 }
 
 type desktopRequest struct {
-	Op   string `json:"op"`
-	Name string `json:"name,omitempty"`
-	ID   string `json:"id,omitempty"`
+	Op     string          `json:"op"`
+	Name   string          `json:"name,omitempty"`
+	ID     string          `json:"id,omitempty"`
+	Limits json.RawMessage `json:"limits,omitempty"`
 }
 
 var desktopID = regexp.MustCompile(`^[a-f0-9]{64}$`)
@@ -63,6 +66,8 @@ func OrbDesktopsRequest(id, input *C.char) C.int {
 	case req.Op == "list":
 	case req.Op == "create" && len(req.Name) > 0 && len(req.Name) <= 48:
 	case req.Op == "start" && desktopID.MatchString(req.ID):
+	case req.Op == "resources" && (req.ID == "" || desktopID.MatchString(req.ID)):
+	case (req.Op == "configure" || req.Op == "restart") && desktopID.MatchString(req.ID):
 	default:
 		return 0
 	}
@@ -76,13 +81,14 @@ func OrbDesktopsRequest(id, input *C.char) C.int {
 		return 0
 	}
 	job.desktops.State = "working"
+	job.desktops.Result = nil
 	job.desktops.Message = "Contacting Orb Desktop…"
 	sshMu.Unlock()
-	go manageDesktops(peer, job, client, payload)
+	go manageDesktops(peer, job, client, req, payload)
 	return 1
 }
 
-func manageDesktops(peer string, job *sshJob, client *ssh.Client, payload string) {
+func manageDesktops(peer string, job *sshJob, client *ssh.Client, req desktopRequest, payload string) {
 	ctx, cancel := context.WithTimeout(job.ctx, 10*time.Minute)
 	defer cancel()
 	update := func(state, message string, data json.RawMessage) {
@@ -92,7 +98,11 @@ func manageDesktops(peer string, job *sshJob, client *ssh.Client, payload string
 			job.desktops.State = state
 			job.desktops.Message = message
 			if data != nil {
-				job.desktops.Items = data
+				if req.Op == "resources" || req.Op == "configure" {
+					job.desktops.Result = data
+				} else {
+					job.desktops.Items = data
+				}
 			}
 		}
 	}
@@ -113,7 +123,16 @@ func manageDesktops(peer string, job *sshJob, client *ssh.Client, payload string
 		scan := bufio.NewScanner(stderr)
 		last := ""
 		for scan.Scan() {
-			last = scan.Text()
+			line := scan.Text()
+			if line == "ORB_DESKTOP_RESOURCE_LIMITS=1" || line == "ORB_DESKTOP_RESOURCE_LIMITS=0" {
+				sshMu.Lock()
+				if sshJobs[peer] == job {
+					job.desktops.Resources = line == "ORB_DESKTOP_RESOURCE_LIMITS=1"
+				}
+				sshMu.Unlock()
+				continue
+			}
+			last = line
 			if len(last) > 300 {
 				last = last[:300]
 			}
@@ -122,7 +141,16 @@ func manageDesktops(peer string, job *sshJob, client *ssh.Client, payload string
 		done <- last
 	}()
 	session.Stdout = &output
-	err = session.Run(`if [ ! -x ` + desktopPath + ` ]; then echo 'Install Orb Desktop on this server first.' >&2; exit 1; fi; case "$(` + desktopPath + ` --version)" in 0.1.0) echo 'Update Orb Desktop on this server before managing desktops.' >&2; exit 1;; esac; exec ` + desktopPath + ` --manage`)
+	requiresResources := req.Op == "resources" || req.Op == "configure" || req.Op == "restart" ||
+		(req.Op == "create" && len(req.Limits) > 0 && string(req.Limits) != "null")
+	command := `if [ ! -x ` + desktopPath + ` ]; then echo 'Install Orb Desktop on this server first.' >&2; exit 1; fi; case "$(` +
+		desktopPath + ` --version)" in 0.1.0) echo 'Update Orb Desktop on this server before managing desktops.' >&2; exit 1;; esac; ` +
+		`if ` + desktopPath + ` --resource-limits-supported >/dev/null 2>&1; then echo 'ORB_DESKTOP_RESOURCE_LIMITS=1' >&2; else echo 'ORB_DESKTOP_RESOURCE_LIMITS=0' >&2; `
+	if requiresResources {
+		command += `echo 'Update Orb Desktop on this server to manage resource limits.' >&2; exit 1; `
+	}
+	command += `fi; exec ` + desktopPath + ` --manage`
+	err = session.Run(command)
 	_ = session.Close()
 	last := <-done
 	if ctx.Err() != nil {
@@ -132,10 +160,17 @@ func manageDesktops(peer string, job *sshJob, client *ssh.Client, payload string
 			last = "The desktop operation failed."
 		}
 		update("error", last, nil)
-	} else if raw := json.RawMessage(strings.TrimSpace(output.String())); len(raw) == 0 || raw[0] != '[' || !json.Valid(raw) {
-		update("error", "Invalid desktop inventory.", nil)
 	} else {
-		update("ready", "", raw)
+		raw := json.RawMessage(strings.TrimSpace(output.String()))
+		shape := byte('[')
+		if req.Op == "resources" || req.Op == "configure" {
+			shape = '{'
+		}
+		if len(raw) == 0 || raw[0] != shape || !json.Valid(raw) {
+			update("error", "Invalid desktop management response.", nil)
+		} else {
+			update("ready", "", raw)
+		}
 	}
 }
 
