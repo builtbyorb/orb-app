@@ -70,7 +70,7 @@ function invoke(h, args, q) {
           );
         try {
           const r = JSON.parse(out);
-          if (r.error) throw Error(r.error);
+          if (r?.error) throw Error(r.error);
           resolve(r);
         } catch (e) {
           reject(e);
@@ -107,6 +107,25 @@ async function desktop(p, h, q, permission, active, launch) {
   if (q.action === "status") return { name: d.name, state: d.state };
   if (d.state !== "running")
     throw Error("Open the selected desktop to start it.");
+  if (q.action === "screenshot") {
+    try {
+      const screenshot = await invoke(
+        h,
+        [
+          "/bin/sh",
+          "-c",
+          'if [ ! -x "$HOME/.local/bin/orb-desktop" ]; then echo null; exit 0; fi; exec "$HOME/.local/bin/orb-desktop" --screenshot "$1"',
+          "orb-desktop",
+          id,
+        ],
+        q,
+      );
+      if (screenshot) return { ...screenshot, name: d.name };
+    } catch (error) {
+      // Older hosts only have the original in-container capture path.
+      if (!error.message.startsWith("Unknown argument.")) throw error;
+    }
+  }
   const r = await invoke(
     h,
     [

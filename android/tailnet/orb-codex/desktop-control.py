@@ -8,7 +8,7 @@ def run(q):
     action=q['action']
     w,h=map(int,x('getdisplaygeometry').split())
     scale=min(1,1600/w,1100/h)
-    width,height=round(w*scale),round(h*scale)
+    width,height=max(1,round(w*scale)),max(1,round(h*scale))
     def point(a,b):
         i,j=q[a],q[b]
         if type(i)!=int or type(j)!=int or not (0<=i<width and 0<=j<height):
